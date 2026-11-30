@@ -1,0 +1,8 @@
+node_modules/
+.superpowers/
+.petcode/
+tools/sheet-extractor/out/
+__pycache__/
+.pytest_cache/
+*.pyc
+dist/
