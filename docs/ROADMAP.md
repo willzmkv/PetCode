@@ -29,7 +29,8 @@ Este documento registra a decomposição do projeto **PetCode** em **3 subprojet
   3. `src/pet-engine/`: compositor `Framebuffer48x36`, renderizador `HalfBlock` monocromático, `PetStateMachine` (4 níveis de prioridade + autonomia ociosa), `NeedsManager` (Energia via timer `/config`, Fome via `/feed`/tamanho do prompt, Higiene via `/bath`/`/compact`, Hidratação, Humor, Saúde), `ExhaustionMonitor` (alerta aos `85%` de tokens ou `0%` de energia com geração de relatório `.md` detalhado para retomada) e persistência atômica em `.petcode/`.
   4. `src/tui/`: shell Ink Layout A + comandos slash + `/sim` para simular todos os eventos de agente ao vivo.
 - **Spec**: [`docs/superpowers/specs/2026-11-30-petcode-subproject1-sprites-pet-engine-design.md`](superpowers/specs/2026-11-30-petcode-subproject1-sprites-pet-engine-design.md)
-- **Status**: `[x] Brainstorming concluído` → `[x] Spec escrita` → `[ ] Aprovação final da Spec` → `[ ] Plano de implementação` → `[ ] Execução & Testes`
+- **Plano**: [`docs/superpowers/plans/2026-11-30-petcode-subproject1-implementation.md`](superpowers/plans/2026-11-30-petcode-subproject1-implementation.md)
+- **Status**: `[x] Brainstorming concluído` → `[x] Spec aprovada` → `[x] Plano escrito` → `[ ] Execução & Testes (Tasks 1–8)`
 
 ### Subprojeto 2 — Núcleo Agêntico & Ferramentas de Código *(Planejado)*
 - **Pré-requisito**: Subprojeto 1 concluído e testado.
