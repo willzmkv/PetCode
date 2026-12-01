@@ -1,0 +1,24 @@
+{
+  "name": "petcode",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "bun run src/index.ts",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "extract:snoopy": "python tools/sheet-extractor/extract_sheet.py --image docs/references/snoopy-sheet-ref.png --map tools/sheet-extractor/snoopy.sheet-map.json --out assets/pets/snoopy.pet.json --preview tools/sheet-extractor/out/snoopy-preview.html",
+    "gen:pets": "python tools/pet-generator/generate_pets.py --out-dir assets/pets"
+  },
+  "dependencies": {
+    "ink": "^5.2.1",
+    "react": "^18.3.1",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.2.10",
+    "@types/react": "^18.3.18",
+    "ink-testing-library": "^4.0.0",
+    "typescript": "^5.8.2"
+  }
+}
