@@ -42,6 +42,12 @@ export const PetStateAnimationSchema = z.object({
   frames: z.array(SpriteFrameSchema).min(1),
 });
 
+export type SpriteFrame = z.infer<typeof SpriteFrameSchema>;
+export type PetStateAnimation = z.infer<typeof PetStateAnimationSchema>;
+export type PetAssetStates = Partial<Record<PetStateName, PetStateAnimation>> & {
+  idle: PetStateAnimation;
+};
+
 export const PetAssetSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
@@ -56,15 +62,15 @@ export const PetAssetSchema = z.object({
   }),
   states: z
     .record(z.enum(PET_STATES), PetStateAnimationSchema)
-    .refine((states) => Boolean(states.idle), {
-      message: 'Pet asset must define at least the "idle" state',
-    }),
+    .refine(
+      (states): states is PetAssetStates => Boolean(states.idle),
+      { message: 'Pet asset must define at least the "idle" state' }
+    ),
 });
 
-export type SpriteFrame = string[];
-export type PetStateAnimation = z.infer<typeof PetStateAnimationSchema>;
 export type PetAsset = z.infer<typeof PetAssetSchema>;
 
+/** Vital needs for a pet, each clamped to the inclusive 0..100 range. */
 export interface PetNeeds {
   energy: number;
   hunger: number;

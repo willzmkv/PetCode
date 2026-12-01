@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { PET_SPECIES, type PetSpeciesId } from './pet';
+import { PET_SPECIES } from './pet';
 
 export const PetCodeConfigSchema = z.object({
   activePet: z.enum(PET_SPECIES),
@@ -12,7 +12,7 @@ export const PetCodeConfigSchema = z.object({
 export type PetCodeConfig = z.infer<typeof PetCodeConfigSchema>;
 
 export const DEFAULT_CONFIG: PetCodeConfig = {
-  activePet: 'snoopy' as PetSpeciesId,
+  activePet: 'snoopy',
   workDurationMinutes: 480,
   tokenBudget: 200_000,
   exhaustionThresholdPct: 85,
