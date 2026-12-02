@@ -1,0 +1,51 @@
+import { describe, expect, it } from 'bun:test';
+import { Framebuffer48x36 } from '../src/pet-engine/framebuffer';
+import { renderHalfBlocks } from '../src/pet-engine/halfblock-renderer';
+import { loadPetAsset } from '../src/pet-engine/sprite-loader';
+
+describe('halfblock-renderer', () => {
+  it('renders 48x36 into exact 48x18 lines using only Half-Blocks without ANSI color escapes', () => {
+    const fb = new Framebuffer48x36();
+    fb.setPixel(0, 0, true);
+    fb.setPixel(0, 1, true); // -> █
+    fb.setPixel(1, 0, true); // -> ▀
+    fb.setPixel(2, 1, true); // -> ▄
+
+    const lines = renderHalfBlocks(fb);
+    expect(lines).toHaveLength(18);
+    for (const line of lines) {
+      expect(line).toHaveLength(48);
+      expect(line.includes('\x1b')).toBe(false);
+      expect(line).toMatch(/^[█▀▄ ]+$/);
+    }
+    expect(lines[0].startsWith('█▀▄ ')).toBe(true);
+  });
+
+  it('renders full composed scenes with only [█▀▄ ] characters and zero ANSI escapes', async () => {
+    const snoopy = await loadPetAsset('snoopy');
+    const coelho = await loadPetAsset('coelho');
+    const fb = new Framebuffer48x36();
+
+    const scenes = [
+      { asset: snoopy, state: 'thinking' as const, frameIndex: 0, tick: 2, walkOffsetX: 8 },
+      { asset: snoopy, state: 'walk_right' as const, frameIndex: 1, tick: 4, walkOffsetX: 14 },
+      { asset: coelho, state: 'reading' as const, frameIndex: 0, tick: 1, walkOffsetX: 8 },
+      { asset: coelho, state: 'sleeping' as const, frameIndex: 1, tick: 3, walkOffsetX: 8 },
+    ];
+
+    for (const scene of scenes) {
+      fb.composeScene(scene);
+      const lines = renderHalfBlocks(fb);
+      expect(lines).toHaveLength(18);
+      for (const line of lines) {
+        expect(line).toHaveLength(48);
+        expect(line).toMatch(/^[█▀▄ ]+$/);
+        expect(/\x1b/.test(line)).toBe(false);
+      }
+      // Floor at pixel row y=34 (top of half-block row 17) with empty y=35 renders as '▀' on even x in 2..44
+      expect(lines[17][2]).toBe('▀');
+      expect(lines[17][3]).toBe(' ');
+      expect(lines[17][44]).toBe('▀');
+    }
+  });
+});
