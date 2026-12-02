@@ -1,11 +1,22 @@
 import { Box, Text, useInput, useStdin } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
+import {
+  applyAutocompleteSuggestion,
+  getAutocompleteSuggestions,
+  type AutocompleteSuggestion,
+} from '../autocomplete';
 
 export interface CommandInputProps {
   placeholder?: string;
   onSubmit: (value: string) => void;
   onInputEnd?: () => void;
+  workspaceFiles?: readonly string[];
+  suggestionsEnabled?: boolean;
+  maxVisibleSuggestions?: number;
+  showDescriptions?: boolean;
 }
+
+const DEFAULT_MAX_VISIBLE_SUGGESTIONS = 6;
 
 function stripControlChars(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
@@ -41,30 +52,122 @@ function splitChunkLines(
   };
 }
 
-/** Interactive single-line command/prompt input with piped non-TTY fallback support. */
+/** Interactive single-line command/prompt input with monochrome autocomplete and piped non-TTY support. */
 export const CommandInput: React.FC<CommandInputProps> = ({
   placeholder = 'Digite /help ou prompt...',
   onSubmit,
   onInputEnd,
+  workspaceFiles = [],
+  suggestionsEnabled = true,
+  maxVisibleSuggestions = DEFAULT_MAX_VISIBLE_SUGGESTIONS,
+  showDescriptions = true,
 }) => {
   const [value, setValue] = useState('');
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [dismissedForValue, setDismissedForValue] = useState<string | null>(null);
+
   const valueRef = useRef('');
+  const selectedIndexRef = useRef(0);
+  const dismissedForValueRef = useRef<string | null>(null);
   const pendingCrRef = useRef(false);
   const onSubmitRef = useRef(onSubmit);
   const onInputEndRef = useRef(onInputEnd);
+  const workspaceFilesRef = useRef(workspaceFiles);
+  const suggestionsEnabledRef = useRef(suggestionsEnabled);
+
   const { isRawModeSupported, stdin } = useStdin();
   const rawModeActive = Boolean(isRawModeSupported);
 
   onSubmitRef.current = onSubmit;
   onInputEndRef.current = onInputEnd;
+  workspaceFilesRef.current = workspaceFiles;
+  suggestionsEnabledRef.current = suggestionsEnabled;
+
+  const updateInputState = (nextValue: string) => {
+    valueRef.current = nextValue;
+    selectedIndexRef.current = 0;
+    dismissedForValueRef.current = null;
+    setValue(nextValue);
+    setSelectedIndex(0);
+    setDismissedForValue(null);
+  };
+
+  const getActiveSuggestions = (currentValue: string): AutocompleteSuggestion[] => {
+    if (
+      !rawModeActive ||
+      !suggestionsEnabledRef.current ||
+      dismissedForValueRef.current === currentValue
+    ) {
+      return [];
+    }
+    return getAutocompleteSuggestions(currentValue, workspaceFilesRef.current);
+  };
 
   useInput(
     (input, key) => {
+      if (key.escape) {
+        pendingCrRef.current = false;
+        const active = getActiveSuggestions(valueRef.current);
+        if (active.length > 0) {
+          dismissedForValueRef.current = valueRef.current;
+          setDismissedForValue(valueRef.current);
+        }
+        return;
+      }
+
+      if (key.upArrow) {
+        pendingCrRef.current = false;
+        const active = getActiveSuggestions(valueRef.current);
+        if (active.length > 0) {
+          const nextIdx = (selectedIndexRef.current - 1 + active.length) % active.length;
+          selectedIndexRef.current = nextIdx;
+          setSelectedIndex(nextIdx);
+        }
+        return;
+      }
+
+      if (key.downArrow) {
+        pendingCrRef.current = false;
+        const active = getActiveSuggestions(valueRef.current);
+        if (active.length > 0) {
+          const nextIdx = (selectedIndexRef.current + 1) % active.length;
+          selectedIndexRef.current = nextIdx;
+          setSelectedIndex(nextIdx);
+        }
+        return;
+      }
+
+      if (key.tab) {
+        pendingCrRef.current = false;
+        const active = getActiveSuggestions(valueRef.current);
+        if (active.length > 0) {
+          const safeIdx = Math.min(selectedIndexRef.current, active.length - 1);
+          const next = applyAutocompleteSuggestion(valueRef.current, active[safeIdx]);
+          updateInputState(next);
+        }
+        return;
+      }
+
       if (key.return) {
+        const active = getActiveSuggestions(valueRef.current);
+        if (active.length > 0) {
+          const safeIdx = Math.min(selectedIndexRef.current, active.length - 1);
+          const selected = active[safeIdx];
+          const completed = applyAutocompleteSuggestion(valueRef.current, selected);
+          if (selected.autoSubmitOnEnter) {
+            updateInputState('');
+            pendingCrRef.current = true;
+            onSubmitRef.current(completed);
+          } else {
+            pendingCrRef.current = false;
+            updateInputState(completed);
+          }
+          return;
+        }
+
         const current = valueRef.current;
-        valueRef.current = '';
+        updateInputState('');
         pendingCrRef.current = true;
-        setValue('');
         onSubmitRef.current(current);
         return;
       }
@@ -73,9 +176,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         pendingCrRef.current = false;
         const chars = [...valueRef.current];
         if (chars.length > 0) {
-          const next = chars.slice(0, -1).join('');
-          valueRef.current = next;
-          setValue(next);
+          updateInputState(chars.slice(0, -1).join(''));
         }
         return;
       }
@@ -90,8 +191,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         pendingCrRef.current = split.trailingCr;
 
         if (split.completedLines.length > 0) {
-          valueRef.current = split.remainder;
-          setValue(split.remainder);
+          updateInputState(split.remainder);
           for (const line of split.completedLines) {
             onSubmitRef.current(line);
           }
@@ -99,8 +199,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         }
 
         if (split.remainder !== valueRef.current) {
-          valueRef.current = split.remainder;
-          setValue(split.remainder);
+          updateInputState(split.remainder);
         }
       }
     },
@@ -146,11 +245,55 @@ export const CommandInput: React.FC<CommandInputProps> = ({
     };
   }, [rawModeActive, stdin]);
 
+  const suggestions =
+    rawModeActive && suggestionsEnabled && dismissedForValue !== value
+      ? getAutocompleteSuggestions(value, workspaceFiles)
+      : [];
+  const maxVisible = Math.max(1, maxVisibleSuggestions);
+  const safeSelected =
+    suggestions.length > 0 ? Math.min(selectedIndex, suggestions.length - 1) : 0;
+  const windowStart = Math.max(
+    0,
+    Math.min(
+      safeSelected - Math.floor(maxVisible / 2),
+      Math.max(0, suggestions.length - maxVisible)
+    )
+  );
+  const visibleSuggestions = suggestions.slice(windowStart, windowStart + maxVisible);
+  const hiddenCount = Math.max(0, suggestions.length - visibleSuggestions.length);
+
   return (
-    <Box borderStyle="single" paddingX={1}>
-      <Text>
-        &gt; {value.length > 0 ? value : <Text dimColor>{placeholder}</Text>}
-      </Text>
+    <Box flexDirection="column">
+      {visibleSuggestions.length > 0 && (
+        <Box borderStyle="single" flexDirection="column" paddingX={1}>
+          {visibleSuggestions.map((item, idx) => {
+            const globalIndex = windowStart + idx;
+            const isSelected = globalIndex === safeSelected;
+            return (
+              <Text
+                key={item.id}
+                bold={isSelected}
+                inverse={isSelected}
+                wrap="truncate-end"
+              >
+                {isSelected ? '▸ ' : '  '}
+                {item.label}
+                {showDescriptions ? ` — ${item.description}` : ''}
+              </Text>
+            );
+          })}
+          {hiddenCount > 0 && (
+            <Text dimColor>
+              (+{hiddenCount} {hiddenCount === 1 ? 'opção' : 'opções'} · ↑↓ Tab/Enter Esc)
+            </Text>
+          )}
+        </Box>
+      )}
+      <Box borderStyle="single" paddingX={1}>
+        <Text>
+          &gt; {value.length > 0 ? value : <Text dimColor>{placeholder}</Text>}
+        </Text>
+      </Box>
     </Box>
   );
 };

@@ -658,4 +658,112 @@ describe('TUI Layout A', () => {
     expect(printed[1]).toContain('Uso:');
     expect(printed[1]).toContain('pet            Inicia a TUI interativa');
   });
+
+  it('navigates CommandInput autocomplete with arrows, Tab, smart Enter, Esc, and @file mentions', async () => {
+    const submitted: string[] = [];
+    const files = ['package.json', 'src/index.ts', 'src/tui/App.tsx'];
+    const { stdin, lastFrame } = render(
+      <CommandInput
+        workspaceFiles={files}
+        onSubmit={(v) => submitted.push(v)}
+      />
+    );
+    await flushEffects();
+
+    // 1. Typing '/sw' opens monochrome suggestion box above '>' showing '/switch-pet'
+    stdin.write('/sw');
+    const swOut = await waitForFrame(lastFrame, (out) => out.includes('/switch-pet'));
+    expect(swOut).toContain('▸ /switch-pet');
+    expect(swOut).not.toMatch(/\x1b\[(?:3[0-9]|4[0-9]|9[0-9]|10[0-9])(?:;[0-9]+)*m/);
+
+    // 2. Enter on arg-taking command (/switch-pet ) completes without submitting and shows species
+    stdin.write('\r');
+    const speciesOut = await waitForFrame(
+      lastFrame,
+      (out) => out.includes('> /switch-pet ') && out.includes('snoopy') && out.includes('galinha')
+    );
+    expect(speciesOut).toContain('▸ snoopy');
+    expect(submitted).toEqual([]);
+
+    // 3. Arrow Down navigates down to 'coelho', then Enter submits complete command
+    stdin.write('\x1b[B');
+    await waitForFrame(lastFrame, (out) => out.includes('▸ coelho'));
+    stdin.write('\r');
+    await waitForCondition(() => submitted.length === 1);
+    expect(submitted[0]).toBe('/switch-pet coelho');
+
+    // 4. Tab on '@src/i' completes '@src/index.ts ' without submitting
+    stdin.write('ver @src/i');
+    await waitForFrame(lastFrame, (out) => out.includes('@src/index.ts'));
+    stdin.write('\t');
+    await waitForFrame(lastFrame, (out) => out.includes('> ver @src/index.ts '));
+    expect(submitted).toEqual(['/switch-pet coelho']);
+
+    // Submit completed prompt manually
+    stdin.write('\r');
+    await waitForCondition(() => submitted.length === 2);
+    expect(submitted[1]).toBe('ver @src/index.ts ');
+
+    // 5. Esc dismisses popup so Enter sends literal '/s' instead of auto-accepting '/sleep'
+    stdin.write('/s');
+    await waitForFrame(lastFrame, (out) => out.includes('/sleep'));
+    stdin.write('\x1b');
+    await waitForFrame(lastFrame, (out) => !out.includes('/sleep'));
+    stdin.write('\r');
+    await waitForCondition(() => submitted.length === 3);
+    expect(submitted[2]).toBe('/s');
+  });
+
+  it('integrates autocomplete into App, caps compact popup, and suppresses menu during [S/n]', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tui-ac-app-'));
+    tempDirs.push(dir);
+    const engine = new PetEngine({ storageDir: dir });
+    await engine.init();
+
+    const { stdin, lastFrame, stdout } = render(
+      <App
+        engine={engine}
+        initialColumns={120}
+        workspaceFiles={['package.json', 'src/index.ts', 'src/demo.ts']}
+      />
+    );
+    await waitForFrame(lastFrame, (out) => out.includes('SNOOPY'));
+    await flushEffects();
+
+    // Tab completes '/sw' -> '/switch-pet ', then typing 'ga' + Down + Enter switches to Galinha
+    stdin.write('/sw');
+    await waitForFrame(lastFrame, (out) => out.includes('▸ /switch-pet'));
+    stdin.write('\t');
+    await waitForFrame(lastFrame, (out) => out.includes('▸ snoopy'));
+    stdin.write('ga');
+    await waitForFrame(lastFrame, (out) => out.includes('▸ gato') && out.includes('galinha'));
+    stdin.write('\x1b[B');
+    await waitForFrame(lastFrame, (out) => out.includes('▸ galinha'));
+    stdin.write('\r');
+    await waitForFrame(lastFrame, (out) => out.includes('GALINHA'));
+    expect(engine.getSnapshot().petId).toBe('galinha');
+
+    // Compact mode (< 60 cols) limits visible suggestions cleanly to 3
+    Object.defineProperty(stdout, 'columns', { value: 50, configurable: true });
+    stdout.emit('resize');
+    await waitForFrame(lastFrame, (out) => out.includes('Amplie o terminal'));
+    stdin.write('/');
+    const compactMenu = await waitForFrame(lastFrame, (out) => out.includes('▸ /feed'));
+    expect(compactMenu).toContain('(+');
+    stdin.write('\x1b\b'); // Esc + Backspace clears '/'
+
+    // Trigger exhaustion prompt [S/n]: autocomplete stays suppressed even if '/' is typed
+    Object.defineProperty(stdout, 'columns', { value: 120, configurable: true });
+    stdout.emit('resize');
+    await waitForFrame(lastFrame, (out) => out.includes('PETCODE AGENT'));
+    stdin.write('/sim tokens 85\r');
+    await waitForFrame(lastFrame, (out) => out.includes('[S/n]'));
+
+    stdin.write('/');
+    await flushEffects();
+    expect(lastFrame() ?? '').not.toContain('▸ /feed');
+    stdin.write('\b');
+    stdin.write('n\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Alerta dispensado.'));
+  });
 });

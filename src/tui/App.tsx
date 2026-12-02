@@ -9,6 +9,7 @@ import { EventStream, type LogEntry } from './components/EventStream';
 import { ExhaustionBanner } from './components/ExhaustionBanner';
 import { PetSidebar } from './components/PetSidebar';
 import { TopDock } from './components/TopDock';
+import { scanWorkspaceFiles } from './file-index';
 import { clampPercent, getLayoutMode } from './layout';
 
 const WELCOME_LOG =
@@ -22,6 +23,7 @@ export interface AppProps {
   engine: PetEngine;
   initialColumns?: number;
   initialLogs?: string[];
+  workspaceFiles?: readonly string[];
   promptDoneDelayMs?: number;
   subscribeWarnings?: (listener: (message: string) => void) => () => void;
   onQuit?: () => void;
@@ -36,6 +38,7 @@ export const App: React.FC<AppProps> = ({
   engine,
   initialColumns,
   initialLogs,
+  workspaceFiles,
   promptDoneDelayMs = DEFAULT_PROMPT_DONE_DELAY_MS,
   subscribeWarnings,
   onQuit,
@@ -46,6 +49,7 @@ export const App: React.FC<AppProps> = ({
     () => initialColumns ?? (stdout?.columns || FALLBACK_COLUMNS)
   );
   const [snapshot, setSnapshot] = useState<PetSnapshot>(() => engine.getSnapshot());
+  const [scannedFiles, setScannedFiles] = useState<string[]>([]);
   const nextLogIdRef = useRef((initialLogs?.length ?? 0) + 2);
   const [logs, setLogs] = useState<LogEntry[]>(() =>
     [WELCOME_LOG, ...(initialLogs ?? [])].map((text, idx) => ({ id: idx + 1, text }))
@@ -123,6 +127,19 @@ export const App: React.FC<AppProps> = ({
       clearPromptTimers();
     };
   }, [abortActiveSim, appendLog, clearPromptTimers, engine, stdout, subscribeWarnings]);
+
+  useEffect(() => {
+    if (workspaceFiles !== undefined) return;
+    const controller = new AbortController();
+    void scanWorkspaceFiles(process.cwd(), { signal: controller.signal }).then((files) => {
+      if (!controller.signal.aborted && isMountedRef.current) {
+        setScannedFiles(files);
+      }
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [workspaceFiles]);
 
   const quitApp = useCallback(async () => {
     if (isQuittingRef.current) return;
@@ -368,7 +385,14 @@ export const App: React.FC<AppProps> = ({
         {snapshot.pendingExhaustionPrompt && (
           <ExhaustionBanner message={snapshot.pendingExhaustionPrompt.message} />
         )}
-        <CommandInput onSubmit={handleSubmit} onInputEnd={handleInputEnd} />
+        <CommandInput
+          onSubmit={handleSubmit}
+          onInputEnd={handleInputEnd}
+          workspaceFiles={workspaceFiles ?? scannedFiles}
+          suggestionsEnabled={!snapshot.pendingExhaustionPrompt}
+          maxVisibleSuggestions={isCompact ? 3 : 6}
+          showDescriptions={!isCompact}
+        />
       </Box>
     </Box>
   );
