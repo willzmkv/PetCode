@@ -33,20 +33,14 @@ const STATE_LABELS: Record<PetStateName, string> = {
   interacting: 'Carinho (♡)',
 };
 
-const PASSIVE_STATES = new Set<PetStateName>(['idle', 'walk_left', 'walk_right', 'sleeping']);
+const MAX_TOUCHED_FILES = 200;
+const MAX_RECENT_EVENTS = 40;
 
-const ACTIVE_WAKE_EVENTS = new Set<AgentEvent['type']>([
-  'session_start',
-  'thinking_start',
-  'thinking_idea',
-  'tool_read',
-  'tool_write',
-  'tool_exec',
-  'tool_result',
-  'task_done',
-  'prompt_submitted',
-  'critical_error',
-]);
+interface EngineState {
+  config: PetCodeConfig;
+  needs: NeedsManager;
+  stateMachine: PetStateMachine;
+}
 
 export interface PetEngineOptions {
   petsDir?: string;
@@ -85,15 +79,13 @@ export class PetEngine {
   private readonly recentEvents: string[] = [];
   private readonly listeners = new Set<(snap: PetSnapshot) => void>();
 
-  private initialized = false;
-  private config!: PetCodeConfig;
-  private needs!: NeedsManager;
-  private stateMachine!: PetStateMachine;
+  private engine: EngineState | null = null;
+  private careQueue: Promise<unknown> = Promise.resolve();
   private activeAsset: PetAsset = EMERGENCY_PET;
   private currentFrameIndex = 0;
+  private stateFrameTicks = 0;
   private lastAnimatedState: PetStateName | null = null;
   private lastTickMs = 0;
-  private confirmedSleepByExhaustion = false;
 
   constructor(options: PetEngineOptions = {}) {
     this.petsDir = options.petsDir ?? join(process.cwd(), 'assets', 'pets');
@@ -102,10 +94,11 @@ export class PetEngine {
     this.onWarning = options.onWarning;
   }
 
-  private assertInitialized(): void {
-    if (!this.initialized) {
+  private requireEngine(): EngineState {
+    if (!this.engine) {
       throw new Error('PetEngine must be initialized with init() before use.');
     }
+    return this.engine;
   }
 
   private warn(message: string): void {
@@ -122,21 +115,60 @@ export class PetEngine {
     this.notifyListeners(this.getSnapshot());
   }
 
-  private syncImmediateAnimationState(nowMs: number): void {
-    const nextState = this.stateMachine.evaluate(
-      nowMs,
-      this.needs.getNeeds(),
-      this.confirmedSleepByExhaustion
-    ).state;
+  private resetFrameProgress(): void {
+    this.currentFrameIndex = 0;
+    this.stateFrameTicks = 0;
+  }
+
+  private syncImmediateAnimationState(eng: EngineState, nowMs: number): void {
+    const nextState = eng.stateMachine.evaluate(nowMs, eng.needs.getRawNeeds()).state;
     if (nextState !== this.lastAnimatedState) {
-      this.currentFrameIndex = 0;
+      this.resetFrameProgress();
       this.lastAnimatedState = nextState;
     }
   }
 
-  private async switchPetAsset(petId: PetSpeciesId): Promise<string | undefined> {
-    if (this.assets.has(petId)) {
-      this.activeAsset = this.assets.get(petId)!;
+  private enqueueCareAction<T>(task: () => Promise<T>): Promise<T> {
+    const next = this.careQueue.catch(() => undefined).then(task);
+    this.careQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  private recordTouchedFile(rawTarget: string): void {
+    const target = rawTarget.trim();
+    if (!target) return;
+    // Refresh insertion order so capped eviction drops the oldest untouched entry.
+    this.touchedFiles.delete(target);
+    this.touchedFiles.add(target);
+    if (this.touchedFiles.size > MAX_TOUCHED_FILES) {
+      const oldest = this.touchedFiles.values().next().value;
+      if (oldest !== undefined) this.touchedFiles.delete(oldest);
+    }
+  }
+
+  private recordRecentEvent(event: AgentEvent): void {
+    const entry = `[${event.type}] ${JSON.stringify(event)}`;
+    if (
+      event.type === 'token_usage' &&
+      this.recentEvents.length > 0 &&
+      this.recentEvents[this.recentEvents.length - 1].startsWith('[token_usage] ')
+    ) {
+      this.recentEvents[this.recentEvents.length - 1] = entry;
+      return;
+    }
+    this.recentEvents.push(entry);
+    if (this.recentEvents.length > MAX_RECENT_EVENTS) {
+      this.recentEvents.shift();
+    }
+  }
+
+  private async switchPetAsset(eng: EngineState, petId: PetSpeciesId): Promise<string | undefined> {
+    const cached = this.assets.get(petId);
+    if (cached) {
+      this.activeAsset = cached;
       return undefined;
     }
 
@@ -152,7 +184,7 @@ export class PetEngine {
           const snoopy = this.assets.get('snoopy') ?? (await loadPetAsset('snoopy', this.petsDir));
           this.assets.set('snoopy', snoopy);
           this.activeAsset = snoopy;
-          this.config = { ...this.config, activePet: 'snoopy' };
+          eng.config = { ...eng.config, activePet: 'snoopy' };
           const warning = `Falha ao carregar pet "${petId}" (${detail}); usando fallback "snoopy".`;
           this.warn(warning);
           return warning;
@@ -167,9 +199,9 @@ export class PetEngine {
     }
   }
 
-  private async tryPersistConfig(): Promise<string | undefined> {
+  private async tryPersistConfig(config: PetCodeConfig): Promise<string | undefined> {
     try {
-      await this.storage.saveConfig(this.config);
+      await this.storage.saveConfig(config);
       return undefined;
     } catch (err) {
       const warning = `Falha ao salvar config.json: ${formatErrorDetail(err)}`;
@@ -178,11 +210,11 @@ export class PetEngine {
     }
   }
 
-  private async tryFlush(): Promise<string | undefined> {
+  private async tryFlush(eng: EngineState): Promise<string | undefined> {
     const warnings: Array<string | undefined> = [];
-    warnings.push(await this.tryPersistConfig());
+    warnings.push(await this.tryPersistConfig(eng.config));
     try {
-      await this.storage.saveState(this.needs.serialize());
+      await this.storage.saveState(eng.needs.serialize());
     } catch (err) {
       const warning = `Falha ao salvar state.json: ${formatErrorDetail(err)}`;
       this.warn(warning);
@@ -193,17 +225,23 @@ export class PetEngine {
 
   /** Load persisted config/state and sprite assets; must be awaited before dispatching or ticking. */
   async init(): Promise<void> {
-    this.config = await this.storage.loadConfig();
+    const loadedConfig = await this.storage.loadConfig();
     const savedState = await this.storage.loadState();
-    this.needs = new NeedsManager(this.config, savedState);
-    this.lastTickMs = this.now();
-    this.stateMachine = new PetStateMachine(this.config.autonomyIdleSeconds, this.lastTickMs);
-    this.currentFrameIndex = 0;
-    this.lastAnimatedState = null;
+    const needs = new NeedsManager(loadedConfig, savedState);
+    const lastTickMs = this.now();
+    const stateMachine = new PetStateMachine(loadedConfig.autonomyIdleSeconds, lastTickMs);
 
-    await this.switchPetAsset(this.config.activePet);
-    this.initialized = true;
-    this.syncImmediateAnimationState(this.lastTickMs);
+    this.touchedFiles.clear();
+    this.recentEvents.length = 0;
+    this.resetFrameProgress();
+    this.lastAnimatedState = null;
+    this.activeAsset = EMERGENCY_PET;
+    this.lastTickMs = lastTickMs;
+
+    const eng: EngineState = { config: loadedConfig, needs, stateMachine };
+    await this.switchPetAsset(eng, loadedConfig.activePet);
+    this.engine = eng;
+    this.syncImmediateAnimationState(eng, lastTickMs);
   }
 
   /** Subscribe to snapshot emissions triggered by ticks, events, and care actions. */
@@ -216,153 +254,161 @@ export class PetEngine {
 
   /** Feed an agent lifecycle or tool event into the pet needs and state machine. */
   dispatchAgentEvent(event: AgentEvent): void {
-    this.assertInitialized();
+    const eng = this.requireEngine();
     const t = this.now();
-    this.needs.applyAgentEvent(event);
-    this.stateMachine.handleAgentEvent(event, t);
-    if (ACTIVE_WAKE_EVENTS.has(event.type)) {
-      this.confirmedSleepByExhaustion = false;
-    }
-    if ((event.type === 'tool_read' || event.type === 'tool_write') && event.target.trim()) {
-      this.touchedFiles.add(event.target);
-    }
-    this.recentEvents.push(`[${event.type}] ${JSON.stringify(event)}`);
-    if (this.recentEvents.length > 40) this.recentEvents.shift();
+    eng.needs.applyAgentEvent(event);
 
-    this.syncImmediateAnimationState(t);
+    if (
+      event.type === 'token_usage' &&
+      event.tokenBudget !== undefined &&
+      Number.isFinite(event.tokenBudget) &&
+      event.tokenBudget >= 1000
+    ) {
+      eng.config = { ...eng.config, tokenBudget: eng.needs.getTokens().budget };
+    }
+
+    eng.stateMachine.handleAgentEvent(event, t);
+    if (event.type === 'tool_read' || event.type === 'tool_write') {
+      this.recordTouchedFile(event.target);
+    }
+    this.recordRecentEvent(event);
+
+    this.syncImmediateAnimationState(eng, t);
     this.emit();
   }
 
-  /** Execute a user care, configuration, pet-switch, or exhaustion-handoff action. */
+  /** Execute a user care, configuration, pet-switch, or exhaustion-handoff action sequentially. */
   async dispatchCareAction(action: CareAction): Promise<CareActionResult> {
-    this.assertInitialized();
-    const t = this.now();
+    this.requireEngine();
+    return this.enqueueCareAction(async () => {
+      const eng = this.requireEngine();
+      const t = this.now();
 
-    if (action.type === 'switch_pet') {
-      const validPetId = PetCodeConfigSchema.shape.activePet.parse(action.petId);
-      this.config = { ...this.config, activePet: validPetId };
-      this.currentFrameIndex = 0;
-      const assetWarning = await this.switchPetAsset(validPetId);
-      const storageWarning = await this.tryPersistConfig();
-      const warning = combineWarnings(assetWarning, storageWarning);
-      this.emit();
-      return {
-        message: `Pet alterado para ${this.activeAsset.name}.`,
-        ...(warning ? { warning } : {}),
-      };
-    }
-
-    if (action.type === 'update_config') {
-      const nextConfig = PetCodeConfigSchema.parse({ ...this.config, ...action.patch });
-      const petChanged = nextConfig.activePet !== this.config.activePet;
-      this.config = nextConfig;
-
-      let assetWarning: string | undefined;
-      if (petChanged) {
-        this.currentFrameIndex = 0;
-        assetWarning = await this.switchPetAsset(this.config.activePet);
-      }
-
-      this.needs.updateConfig(this.config);
-      this.stateMachine.setAutonomyIdleSeconds(this.config.autonomyIdleSeconds);
-      const storageWarning = await this.tryPersistConfig();
-      const warning = combineWarnings(assetWarning, storageWarning);
-      this.emit();
-      return {
-        message: 'Configuração atualizada.',
-        ...(warning ? { warning } : {}),
-      };
-    }
-
-    if (action.type === 'confirm_handoff') {
-      const pending = this.needs.getPendingExhaustionPrompt(this.activeAsset.name);
-      const reason = pending?.reason ?? 'tokens';
-
-      if (action.accepted) {
-        let handoffPath: string;
-        try {
-          handoffPath = await writeHandoffReport(this.storage.rootDir, {
-            petId: this.config.activePet,
-            petName: this.activeAsset.name,
-            reason,
-            needs: this.needs.getNeeds(),
-            workTimer: this.needs.getWorkTimer(),
-            tokens: this.needs.getTokens(),
-            recentEvents: this.recentEvents,
-            touchedFiles: [...this.touchedFiles],
-            now: new Date(t),
-          });
-        } catch (err) {
-          const warning = `Falha ao gravar relatório de handoff: ${formatErrorDetail(err)}`;
-          this.warn(warning);
-          this.emit();
-          return {
-            warning,
-            message: 'Não foi possível gravar o relatório em disco.',
-          };
-        }
-
-        this.needs.dismissExhaustion(reason);
-        this.confirmedSleepByExhaustion = true;
-        this.stateMachine.handleCareAction(action, t);
-        this.syncImmediateAnimationState(t);
-        const storageWarning = await this.tryFlush();
+      if (action.type === 'switch_pet') {
+        const validPetId = PetCodeConfigSchema.shape.activePet.parse(action.petId);
+        eng.config = { ...eng.config, activePet: validPetId };
+        this.resetFrameProgress();
+        const assetWarning = await this.switchPetAsset(eng, validPetId);
+        const storageWarning = await this.tryPersistConfig(eng.config);
+        const warning = combineWarnings(assetWarning, storageWarning);
         this.emit();
         return {
-          handoffPath,
-          message: `Relatório salvo em ${handoffPath}`,
-          ...(storageWarning ? { warning: storageWarning } : {}),
+          message: `Pet alterado para ${this.activeAsset.name}.`,
+          ...(warning ? { warning } : {}),
         };
       }
 
-      this.needs.dismissExhaustion(reason);
-      this.stateMachine.handleCareAction(action, t);
+      if (action.type === 'update_config') {
+        const nextConfig = PetCodeConfigSchema.parse({ ...eng.config, ...action.patch });
+        const petChanged = nextConfig.activePet !== eng.config.activePet;
+        eng.config = nextConfig;
+
+        let assetWarning: string | undefined;
+        if (petChanged) {
+          this.resetFrameProgress();
+          assetWarning = await this.switchPetAsset(eng, eng.config.activePet);
+        }
+
+        eng.needs.updateConfig(eng.config);
+        eng.stateMachine.setAutonomyIdleSeconds(eng.config.autonomyIdleSeconds);
+        const storageWarning = await this.tryPersistConfig(eng.config);
+        const warning = combineWarnings(assetWarning, storageWarning);
+        this.emit();
+        return {
+          message: 'Configuração atualizada.',
+          ...(warning ? { warning } : {}),
+        };
+      }
+
+      if (action.type === 'confirm_handoff') {
+        const pending = eng.needs.getPendingExhaustionPrompt(this.activeAsset.name);
+        if (!pending) {
+          return { message: 'Nenhum alerta de exaustão pendente.' };
+        }
+
+        if (action.accepted) {
+          let handoffPath: string;
+          try {
+            handoffPath = await writeHandoffReport(this.storage.rootDir, {
+              petId: eng.config.activePet,
+              petName: this.activeAsset.name,
+              reason: pending.reason,
+              needs: eng.needs.getNeeds(),
+              workTimer: eng.needs.getWorkTimer(),
+              tokens: eng.needs.getTokens(),
+              recentEvents: this.recentEvents,
+              touchedFiles: [...this.touchedFiles],
+              now: new Date(t),
+            });
+          } catch (err) {
+            const warning = `Falha ao gravar relatório de handoff: ${formatErrorDetail(err)}`;
+            this.warn(warning);
+            this.emit();
+            return {
+              warning,
+              message: 'Não foi possível gravar o relatório em disco.',
+            };
+          }
+
+          const tokens = eng.needs.getTokens();
+          const rawNeeds = eng.needs.getRawNeeds();
+          if (tokens.percentUsed >= tokens.thresholdPct) {
+            eng.needs.dismissExhaustion('tokens');
+          }
+          if (rawNeeds.energy <= 0) {
+            eng.needs.dismissExhaustion('energy');
+          }
+
+          eng.stateMachine.handleCareAction(action, t);
+          this.syncImmediateAnimationState(eng, t);
+          const storageWarning = await this.tryFlush(eng);
+          this.emit();
+          return {
+            handoffPath,
+            message: `Relatório salvo em ${handoffPath}`,
+            ...(storageWarning ? { warning: storageWarning } : {}),
+          };
+        }
+
+        eng.needs.dismissExhaustion(pending.reason);
+        eng.stateMachine.handleCareAction(action, t);
+        this.emit();
+        return { message: 'Alerta dispensado.' };
+      }
+
+      eng.needs.applyCareAction(action);
+      eng.stateMachine.handleCareAction(action, t);
+      this.syncImmediateAnimationState(eng, t);
       this.emit();
-      return { message: 'Alerta dispensado.' };
-    }
-
-    if (action.type === 'wake') {
-      this.confirmedSleepByExhaustion = false;
-    }
-
-    this.needs.applyCareAction(action);
-    this.stateMachine.handleCareAction(action, t);
-    this.syncImmediateAnimationState(t);
-    this.emit();
-    return {};
+      return {};
+    });
   }
 
   /** Advance one 4-FPS tick (needs time progression, state machine step, and animation frame). */
   tick(): PetSnapshot {
-    this.assertInitialized();
+    const eng = this.requireEngine();
     const t = this.now();
     const dtMinutes = Math.max(0, (t - this.lastTickMs) / 60_000);
     if (Number.isFinite(t)) {
       this.lastTickMs = t;
     }
 
-    const stepped = this.stateMachine.tick(
-      t,
-      this.needs.getNeeds(),
-      this.confirmedSleepByExhaustion
-    );
-    const isSleeping = stepped.state === 'sleeping';
-    const isActive = !PASSIVE_STATES.has(stepped.state);
-    this.needs.advanceTime(dtMinutes, isActive, isSleeping);
+    const rawBeforeTick = eng.needs.getRawNeeds();
+    eng.stateMachine.tick(t, rawBeforeTick);
+    const isSleeping = eng.stateMachine.isRestSleep();
+    const isActive = !isSleeping && rawBeforeTick.energy > 0 && eng.stateMachine.isAgentWorking(t);
+    eng.needs.advanceTime(dtMinutes, isActive, isSleeping);
 
-    const finalOut = this.stateMachine.evaluate(
-      t,
-      this.needs.getNeeds(),
-      this.confirmedSleepByExhaustion
-    );
+    const finalOut = eng.stateMachine.evaluate(t, eng.needs.getRawNeeds());
 
     if (finalOut.state !== this.lastAnimatedState) {
-      this.currentFrameIndex = 0;
+      this.resetFrameProgress();
       this.lastAnimatedState = finalOut.state;
     } else {
+      this.stateFrameTicks += 1;
       const anim = resolveStateAnimation(this.activeAsset, finalOut.state);
       const frameDiv = Math.max(1, Math.round(4 / anim.fps));
-      if (finalOut.tickCount % frameDiv === 0) {
+      if (this.stateFrameTicks % frameDiv === 0) {
         this.currentFrameIndex = anim.loop
           ? (this.currentFrameIndex + 1) % anim.frames.length
           : Math.min(this.currentFrameIndex + 1, anim.frames.length - 1);
@@ -370,6 +416,7 @@ export class PetEngine {
     }
 
     const snap = this.buildSnapshot(
+      eng,
       finalOut.state,
       finalOut.walkOffsetX,
       finalOut.tickCount,
@@ -381,28 +428,24 @@ export class PetEngine {
 
   /** Set energy percentage directly for simulation testing and emit updated snapshot. */
   setSimulatedEnergyPct(pct: number): void {
-    this.assertInitialized();
-    this.needs.setSimulatedEnergyPct(pct);
+    const eng = this.requireEngine();
+    eng.needs.setSimulatedEnergyPct(pct);
     if (Number.isFinite(pct) && pct > 0) {
-      this.confirmedSleepByExhaustion = false;
-      this.stateMachine.clearExhaustionSleep();
+      eng.stateMachine.clearExhaustionSleep();
     }
-    this.syncImmediateAnimationState(this.now());
+    this.syncImmediateAnimationState(eng, this.now());
     this.emit();
   }
 
   /** Read the current rendered pet snapshot purely without advancing simulation state or animation frames. */
   getSnapshot(): PetSnapshot {
-    this.assertInitialized();
-    const out = this.stateMachine.evaluate(
-      this.now(),
-      this.needs.getNeeds(),
-      this.confirmedSleepByExhaustion
-    );
-    return this.buildSnapshot(out.state, out.walkOffsetX, out.tickCount, out.subMode);
+    const eng = this.requireEngine();
+    const out = eng.stateMachine.evaluate(this.now(), eng.needs.getRawNeeds());
+    return this.buildSnapshot(eng, out.state, out.walkOffsetX, out.tickCount, out.subMode);
   }
 
   private buildSnapshot(
+    eng: EngineState,
     state: PetStateName,
     walkOffsetX: number,
     tickCount: number,
@@ -418,21 +461,21 @@ export class PetEngine {
       subMode,
     });
     return {
-      petId: this.config.activePet,
+      petId: eng.config.activePet,
       petName: this.activeAsset.name,
       state,
       stateLabel: STATE_LABELS[state],
       frameAsciiLines: renderHalfBlocks(this.fb),
-      needs: this.needs.getNeeds(),
-      workTimer: this.needs.getWorkTimer(),
-      tokens: this.needs.getTokens(),
-      pendingExhaustionPrompt: this.needs.getPendingExhaustionPrompt(this.activeAsset.name),
+      needs: eng.needs.getNeeds(),
+      workTimer: eng.needs.getWorkTimer(),
+      tokens: eng.needs.getTokens(),
+      pendingExhaustionPrompt: eng.needs.getPendingExhaustionPrompt(this.activeAsset.name),
     };
   }
 
   /** Persist current config and vital state atomically, emitting non-fatal warnings on I/O errors. */
   async flush(): Promise<void> {
-    this.assertInitialized();
-    await this.tryFlush();
+    const eng = this.requireEngine();
+    await this.tryFlush(eng);
   }
 }

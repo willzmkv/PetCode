@@ -247,6 +247,11 @@ export class NeedsManager {
     if (this.needs.energy > 0) this.dismissedEnergyAlert = false;
   }
 
+  /** Return a defensive copy of unrounded vital needs for exact threshold checks. */
+  getRawNeeds(): PetNeeds {
+    return { ...this.needs };
+  }
+
   /** Return a defensive copy of current vital needs rounded to 2 decimals for display. */
   getNeeds(): PetNeeds {
     return {

@@ -168,4 +168,102 @@ describe('PetStateMachine', () => {
     // At 14s (cycle 1), autonomous walking activates
     expect(sm.tick(epochStart + 14_000, INITIAL_NEEDS, false).state).toBe('walk_right');
   });
+
+  it('enforces strict P2 > P3 priority and prompt_submitted eating superseded by thinking_start', () => {
+    const sm = new PetStateMachine(10, 0);
+
+    // Standalone prompt_submitted sets eating (P3) for 1.5s
+    sm.handleAgentEvent({ type: 'prompt_submitted', charCount: 40, attachedFiles: 0 }, 1000);
+    expect(sm.evaluate(1500, INITIAL_NEEDS, false).state).toBe('eating');
+    expect(sm.evaluate(2600, INITIAL_NEEDS, false).state).toBe('idle');
+
+    // prompt_submitted followed immediately by thinking_start -> P2 thinking wins immediately
+    sm.handleAgentEvent({ type: 'prompt_submitted', charCount: 40, attachedFiles: 0 }, 3000);
+    sm.handleAgentEvent({ type: 'thinking_start' }, 3000);
+    expect(sm.evaluate(3100, INITIAL_NEEDS, false).state).toBe('thinking');
+
+    // User care action (P3 play) does not override ongoing P2 agent work (thinking)
+    sm.handleCareAction({ type: 'play' }, 3500);
+    expect(sm.evaluate(3600, INITIAL_NEEDS, false).state).toBe('thinking');
+  });
+
+  it('clears reading/writing/exercising on tool_result without waking manual or exhaustion sleep', () => {
+    const sm = new PetStateMachine(10, 0);
+
+    for (const ev of [
+      { type: 'tool_read', target: 'a.ts' } as const,
+      { type: 'tool_write', target: 'b.ts' } as const,
+      { type: 'tool_exec', command: 'bun test' } as const,
+    ]) {
+      sm.handleAgentEvent(ev, 1000);
+      expect(sm.evaluate(1100, INITIAL_NEEDS, false).state).not.toBe('idle');
+      sm.handleAgentEvent({ type: 'tool_result', ok: true }, 1200);
+      expect(sm.evaluate(1200, INITIAL_NEEDS, false).state).toBe('idle');
+    }
+
+    // Keeps thinking intact if agent was thinking
+    sm.handleAgentEvent({ type: 'thinking_start' }, 2000);
+    sm.handleAgentEvent({ type: 'tool_result', ok: true }, 2100);
+    expect(sm.evaluate(2100, INITIAL_NEEDS, false).state).toBe('thinking');
+
+    // Does not wake manual sleep
+    sm.handleCareAction({ type: 'sleep' }, 3000);
+    expect(sm.isRestSleep()).toBe(true);
+    sm.handleAgentEvent({ type: 'tool_result', ok: false }, 3100);
+    expect(sm.evaluate(3200, INITIAL_NEEDS, false).state).toBe('sleeping');
+    expect(sm.isRestSleep()).toBe(true);
+
+    // Does not wake exhaustion sleep; clearExhaustionSleep leaves manualSleep intact
+    sm.handleCareAction({ type: 'confirm_handoff', accepted: true }, 4000);
+    sm.handleAgentEvent({ type: 'tool_result', ok: true }, 4100);
+    expect(sm.evaluate(4200, INITIAL_NEEDS, false).state).toBe('sleeping');
+    sm.clearExhaustionSleep();
+    expect(sm.isRestSleep()).toBe(true); // manualSleep still active
+
+    sm.handleCareAction({ type: 'wake' }, 5000);
+    expect(sm.isRestSleep()).toBe(false);
+    sm.handleCareAction({ type: 'confirm_handoff', accepted: true }, 6000);
+    expect(sm.isRestSleep()).toBe(true);
+    sm.clearExhaustionSleep();
+    expect(sm.isRestSleep()).toBe(false);
+  });
+
+  it('reports isAgentWorking only during active P2 work, not P4 autonomy or P3 care', () => {
+    const sm = new PetStateMachine(10, 0);
+
+    expect(sm.isAgentWorking(1000)).toBe(false);
+    // P4 autonomous exercising at cycle 3 (t = 22_500) is NOT agent work
+    expect(sm.evaluate(22_500, INITIAL_NEEDS, false).state).toBe('exercising');
+    expect(sm.isAgentWorking(22_500)).toBe(false);
+
+    // P3 care action is NOT agent work
+    sm.handleCareAction({ type: 'play' }, 23_000);
+    expect(sm.isAgentWorking(23_500)).toBe(false);
+
+    // P2 thinking / thinking_idea / tool_* ARE agent work
+    sm.handleAgentEvent({ type: 'thinking_start' }, 24_000);
+    expect(sm.isAgentWorking(24_100)).toBe(true);
+    sm.handleAgentEvent({ type: 'thinking_idea' }, 25_000);
+    expect(sm.isAgentWorking(25_500)).toBe(true);
+    sm.handleAgentEvent({ type: 'task_done', success: true }, 26_000);
+    expect(sm.isAgentWorking(26_500)).toBe(false);
+  });
+
+  it('bounces walk_right <-> walk_left cleanly across 15 <-> 1 boundaries', () => {
+    const sm = new PetStateMachine(10, 0);
+    const states: string[] = [];
+    const xs: number[] = [];
+
+    // Cycle 1+2 runs from t = 14_000 to 21_999 (8 seconds = 32 ticks at 250ms)
+    for (let t = 14_000; t < 22_000; t += 250) {
+      const out = sm.tick(t, INITIAL_NEEDS, false);
+      states.push(out.state);
+      xs.push(out.walkOffsetX);
+    }
+
+    expect(states).toContain('walk_right');
+    expect(states).toContain('walk_left');
+    expect(Math.max(...xs)).toBe(15);
+    expect(Math.min(...xs)).toBe(1);
+  });
 });

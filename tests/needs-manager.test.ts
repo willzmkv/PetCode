@@ -479,3 +479,22 @@ describe('writeHandoffReport', () => {
     expect(content).not.toContain('\n- ``\n');
   });
 });
+
+describe('NeedsManager getRawNeeds', () => {
+  it('exposes exact unrounded sub-tick precision while getNeeds() rounds for display', () => {
+    const nm = new NeedsManager({ ...DEFAULT_CONFIG, workDurationMinutes: 100 });
+    // At 250ms active tick: energy drops by 100 / 100 * (0.25/60) = 0.004166... per tick
+    // After 23,999 ticks, raw energy is ~0.004166... (> 0), whereas getNeeds().energy rounds to 0.00
+    for (let i = 0; i < 23_999; i++) {
+      nm.advanceTime(0.25 / 60, true, false);
+    }
+    const raw = nm.getRawNeeds();
+    const display = nm.getNeeds();
+    expect(raw.energy).toBeGreaterThan(0);
+    expect(display.energy).toBe(0);
+
+    // Returning a defensive copy does not mutate internal state
+    raw.energy = 99;
+    expect(nm.getRawNeeds().energy).toBeLessThan(0.01);
+  });
+});

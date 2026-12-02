@@ -23,14 +23,24 @@ function sanitizeIdleSeconds(seconds: number): number {
   return Number.isFinite(seconds) ? Math.max(0, seconds) : 10;
 }
 
+function staticOutput(
+  state: PetStateName,
+  subMode: OverlaySubMode,
+  tickCount: number,
+  walkOffsetX = DEFAULT_WALK_X
+): StateMachineOutput {
+  return { state, subMode, walkOffsetX, tickCount };
+}
+
 /**
- * Priority-driven finite state machine (P1 critical/blocking > P2 agent activity & P3 care > P4 idle autonomy)
+ * Priority-driven finite state machine (P1 critical/blocking > P2 agent activity > P3 care > P4 idle autonomy)
  * driving pet animation state, overlay sub-mode, and horizontal walk position.
  */
 export class PetStateMachine {
   private agentState: PetStateName | null = null;
   private agentSubMode: OverlaySubMode = 'dots';
-  private timedOverride: TimedOverride | null = null;
+  private agentTimedOverride: TimedOverride | null = null;
+  private careTimedOverride: TimedOverride | null = null;
   private startledUntilMs: number | null = null;
   private manualSleep = false;
   private exhaustionSleep = false;
@@ -50,9 +60,25 @@ export class PetStateMachine {
     this.autonomyIdleSeconds = sanitizeIdleSeconds(seconds);
   }
 
+  /** Return true only during intentional rest sleep (/sleep or confirmed exhaustion handoff). */
+  isRestSleep(): boolean {
+    return this.manualSleep || this.exhaustionSleep;
+  }
+
   /** Clear exhaustion-confirmed sleep (e.g. when simulated energy is restored above 0). */
   clearExhaustionSleep(): void {
     this.exhaustionSleep = false;
+  }
+
+  /** Return true when P2 agent work is actively executing (used for work-timer energy drain). */
+  isAgentWorking(nowMs: number): boolean {
+    const t = Number.isFinite(nowMs) ? nowMs : this.lastActivityMs;
+    if (this.isRestSleep()) return false;
+    if (this.startledUntilMs !== null && t < this.startledUntilMs) return false;
+    if (this.agentTimedOverride !== null && t < this.agentTimedOverride.untilMs) {
+      return this.agentTimedOverride.state === 'thinking';
+    }
+    return this.agentState !== null;
   }
 
   /** Apply an incoming agent lifecycle or tool event to state machine inputs. */
@@ -63,6 +89,20 @@ export class PetStateMachine {
       return;
     }
 
+    if (event.type === 'tool_result') {
+      if (!this.isRestSleep()) {
+        this.lastActivityMs = t;
+      }
+      if (
+        this.agentState === 'reading' ||
+        this.agentState === 'writing' ||
+        this.agentState === 'exercising'
+      ) {
+        this.agentState = null;
+      }
+      return;
+    }
+
     this.lastActivityMs = t;
     this.manualSleep = false;
     this.exhaustionSleep = false;
@@ -70,46 +110,55 @@ export class PetStateMachine {
     switch (event.type) {
       case 'session_start':
         this.agentState = null;
-        this.timedOverride = { state: 'waking', subMode: 'none', untilMs: t + 2000 };
+        this.agentTimedOverride = { state: 'waking', subMode: 'none', untilMs: t + 2000 };
         break;
       case 'thinking_start':
-        this.timedOverride = null;
+        this.agentTimedOverride = null;
         this.agentState = 'thinking';
         this.agentSubMode = 'dots';
         break;
       case 'thinking_idea':
-        this.timedOverride = { state: 'thinking', subMode: 'idea', untilMs: t + 1500 };
+        this.agentTimedOverride = { state: 'thinking', subMode: 'idea', untilMs: t + 1500 };
         break;
       case 'tool_read':
-        this.timedOverride = null;
+        this.agentTimedOverride = null;
         this.agentState = 'reading';
         this.agentSubMode = 'dots';
         break;
       case 'tool_write':
-        this.timedOverride = null;
+        this.agentTimedOverride = null;
         this.agentState = 'writing';
         this.agentSubMode = 'dots';
         break;
       case 'tool_exec':
-        this.timedOverride = null;
+        this.agentTimedOverride = null;
         this.agentState = 'exercising';
         this.agentSubMode = 'dots';
         break;
       case 'task_done':
         this.agentState = null;
-        this.timedOverride = {
+        this.agentTimedOverride = {
           state: event.success ? 'happy' : 'sad',
           subMode: 'dots',
           untilMs: t + 3000,
         };
         break;
+      case 'prompt_submitted':
+        this.agentState = null;
+        this.agentTimedOverride = null;
+        this.careTimedOverride = { state: 'eating', subMode: 'dots', untilMs: t + 1500 };
+        break;
       case 'critical_error':
         this.agentState = null;
-        this.timedOverride = null;
+        this.agentTimedOverride = null;
+        this.careTimedOverride = null;
         this.startledUntilMs = t + 3000;
         break;
-      default:
+      default: {
+        const _exhaustive: never = event;
+        void _exhaustive;
         break;
+      }
     }
   }
 
@@ -121,114 +170,104 @@ export class PetStateMachine {
     switch (action.type) {
       case 'feed':
         this.manualSleep = false;
-        this.timedOverride = { state: 'eating', subMode: 'dots', untilMs: t + 3000 };
+        this.careTimedOverride = { state: 'eating', subMode: 'dots', untilMs: t + 3000 };
         break;
       case 'water':
         this.manualSleep = false;
-        this.timedOverride = { state: 'drinking', subMode: 'dots', untilMs: t + 3000 };
+        this.careTimedOverride = { state: 'drinking', subMode: 'dots', untilMs: t + 3000 };
         break;
       case 'bath':
         this.manualSleep = false;
-        this.timedOverride = { state: 'bathing', subMode: 'dots', untilMs: t + 3000 };
+        this.careTimedOverride = { state: 'bathing', subMode: 'dots', untilMs: t + 3000 };
         break;
       case 'play':
         this.manualSleep = false;
-        this.timedOverride = { state: 'playing', subMode: 'dots', untilMs: t + 4000 };
+        this.careTimedOverride = { state: 'playing', subMode: 'dots', untilMs: t + 4000 };
         break;
       case 'pet':
         this.manualSleep = false;
-        this.timedOverride = { state: 'interacting', subMode: 'dots', untilMs: t + 3000 };
+        this.careTimedOverride = { state: 'interacting', subMode: 'dots', untilMs: t + 3000 };
         break;
       case 'sleep':
         this.agentState = null;
-        this.timedOverride = null;
+        this.agentTimedOverride = null;
+        this.careTimedOverride = null;
         this.startledUntilMs = null;
         this.manualSleep = true;
         break;
       case 'wake':
         this.manualSleep = false;
         this.exhaustionSleep = false;
-        this.timedOverride = { state: 'waking', subMode: 'none', untilMs: t + 2000 };
+        this.careTimedOverride = { state: 'waking', subMode: 'none', untilMs: t + 2000 };
         break;
       case 'heal':
         this.manualSleep = false;
-        this.timedOverride = { state: 'happy', subMode: 'dots', untilMs: t + 2000 };
+        this.careTimedOverride = { state: 'happy', subMode: 'dots', untilMs: t + 2000 };
         break;
       case 'confirm_handoff':
         if (action.accepted) {
           this.agentState = null;
-          this.timedOverride = null;
+          this.agentTimedOverride = null;
+          this.careTimedOverride = null;
           this.startledUntilMs = null;
           this.exhaustionSleep = true;
         }
         break;
-      default:
+      case 'switch_pet':
+      case 'update_config':
         break;
+      default: {
+        const _exhaustive: never = action;
+        void _exhaustive;
+        break;
+      }
     }
   }
 
   private resolveEvaluation(
     nowMs: number,
     needs: PetNeeds,
-    confirmedSleepByExhaustion: boolean
+    confirmedSleepByExhaustion = false
   ): { output: StateMachineOutput; isWalking: boolean } {
     const t = Number.isFinite(nowMs) ? nowMs : this.lastActivityMs;
 
     // P1: Critical / Blocking
     if (confirmedSleepByExhaustion || this.manualSleep || this.exhaustionSleep || needs.energy <= 0) {
-      return {
-        output: {
-          state: 'sleeping',
-          subMode: 'dots',
-          walkOffsetX: DEFAULT_WALK_X,
-          tickCount: this.tickCount,
-        },
-        isWalking: false,
-      };
+      return { output: staticOutput('sleeping', 'dots', this.tickCount), isWalking: false };
     }
     if (this.startledUntilMs !== null && t < this.startledUntilMs) {
-      return {
-        output: {
-          state: 'startled',
-          subMode: 'dots',
-          walkOffsetX: DEFAULT_WALK_X,
-          tickCount: this.tickCount,
-        },
-        isWalking: false,
-      };
+      return { output: staticOutput('startled', 'dots', this.tickCount), isWalking: false };
     }
     if (needs.health < 50) {
-      return {
-        output: {
-          state: 'sick',
-          subMode: 'dots',
-          walkOffsetX: DEFAULT_WALK_X,
-          tickCount: this.tickCount,
-        },
-        isWalking: false,
-      };
+      return { output: staticOutput('sick', 'dots', this.tickCount), isWalking: false };
     }
 
-    // P2 & P3: Active timed override or ongoing agent state
-    if (this.timedOverride !== null && t < this.timedOverride.untilMs) {
+    // P2: Real-time Agent Activity (timed P2 animations > continuous agentState)
+    if (this.agentTimedOverride !== null && t < this.agentTimedOverride.untilMs) {
       return {
-        output: {
-          state: this.timedOverride.state,
-          subMode: this.timedOverride.subMode,
-          walkOffsetX: DEFAULT_WALK_X,
-          tickCount: this.tickCount,
-        },
+        output: staticOutput(
+          this.agentTimedOverride.state,
+          this.agentTimedOverride.subMode,
+          this.tickCount
+        ),
         isWalking: false,
       };
     }
     if (this.agentState !== null) {
       return {
-        output: {
-          state: this.agentState,
-          subMode: this.agentSubMode,
-          walkOffsetX: DEFAULT_WALK_X,
-          tickCount: this.tickCount,
-        },
+        output: staticOutput(this.agentState, this.agentSubMode, this.tickCount),
+        isWalking: false,
+      };
+    }
+
+    // P3: User Care Actions
+    if (this.careTimedOverride !== null && t < this.careTimedOverride.untilMs) {
+      return {
+        output: staticOutput(
+          this.careTimedOverride.state,
+          this.careTimedOverride.subMode,
+          this.tickCount
+        ),
         isWalking: false,
       };
     }
@@ -239,65 +278,48 @@ export class PetStateMachine {
       const cycle = Math.floor((idleElapsedSec - this.autonomyIdleSeconds) / 4) % 4;
       if (cycle === 1 || cycle === 2) {
         return {
-          output: {
-            state: this.walkDir === 1 ? 'walk_right' : 'walk_left',
-            subMode: 'none',
-            walkOffsetX: this.walkX,
-            tickCount: this.tickCount,
-          },
+          output: staticOutput(
+            this.walkDir === 1 ? 'walk_right' : 'walk_left',
+            'none',
+            this.tickCount,
+            this.walkX
+          ),
           isWalking: true,
         };
       }
       if (cycle === 3 && (needs.hunger < 25 || needs.hydration < 25 || needs.mood < 25)) {
-        return {
-          output: {
-            state: 'sad',
-            subMode: 'none',
-            walkOffsetX: DEFAULT_WALK_X,
-            tickCount: this.tickCount,
-          },
-          isWalking: false,
-        };
+        return { output: staticOutput('sad', 'none', this.tickCount), isWalking: false };
       }
       if (cycle === 3 && needs.mood >= 75) {
-        return {
-          output: {
-            state: 'exercising',
-            subMode: 'none',
-            walkOffsetX: DEFAULT_WALK_X,
-            tickCount: this.tickCount,
-          },
-          isWalking: false,
-        };
+        return { output: staticOutput('exercising', 'none', this.tickCount), isWalking: false };
       }
     }
 
-    return {
-      output: {
-        state: 'idle',
-        subMode: 'none',
-        walkOffsetX: DEFAULT_WALK_X,
-        tickCount: this.tickCount,
-      },
-      isWalking: false,
-    };
+    return { output: staticOutput('idle', 'none', this.tickCount), isWalking: false };
   }
 
   /** Purely inspect the current state without mutating tickCount or walk position. */
-  evaluate(nowMs: number, needs: PetNeeds, confirmedSleepByExhaustion: boolean): StateMachineOutput {
+  evaluate(
+    nowMs: number,
+    needs: PetNeeds,
+    confirmedSleepByExhaustion = false
+  ): StateMachineOutput {
     return this.resolveEvaluation(nowMs, needs, confirmedSleepByExhaustion).output;
   }
 
   /** Advance one 4-FPS simulation tick, expiring timed states and stepping autonomous walk bounds. */
-  tick(nowMs: number, needs: PetNeeds, confirmedSleepByExhaustion: boolean): StateMachineOutput {
+  tick(nowMs: number, needs: PetNeeds, confirmedSleepByExhaustion = false): StateMachineOutput {
     const t = Number.isFinite(nowMs) ? nowMs : this.lastActivityMs;
     this.tickCount += 1;
 
     if (this.startledUntilMs !== null && t >= this.startledUntilMs) {
       this.startledUntilMs = null;
     }
-    if (this.timedOverride !== null && t >= this.timedOverride.untilMs) {
-      this.timedOverride = null;
+    if (this.agentTimedOverride !== null && t >= this.agentTimedOverride.untilMs) {
+      this.agentTimedOverride = null;
+    }
+    if (this.careTimedOverride !== null && t >= this.careTimedOverride.untilMs) {
+      this.careTimedOverride = null;
     }
 
     const resolved = this.resolveEvaluation(t, needs, confirmedSleepByExhaustion);
@@ -310,12 +332,12 @@ export class PetStateMachine {
         this.walkX = MIN_WALK_X;
         this.walkDir = 1;
       }
-      return {
-        state: this.walkDir === 1 ? 'walk_right' : 'walk_left',
-        subMode: 'none',
-        walkOffsetX: this.walkX,
-        tickCount: this.tickCount,
-      };
+      return staticOutput(
+        this.walkDir === 1 ? 'walk_right' : 'walk_left',
+        'none',
+        this.tickCount,
+        this.walkX
+      );
     }
 
     this.walkX = DEFAULT_WALK_X;

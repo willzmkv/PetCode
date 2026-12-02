@@ -328,4 +328,183 @@ describe('PetEngine', () => {
     // Direct flush() also warns non-fatally without throwing
     await expect(engine.flush()).resolves.toBeUndefined();
   });
+
+  it('does not bounce at 0% energy across 4-FPS ticks and keeps energy prompt until confirmed or woken', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-zero-energy-stable-'));
+    tempDirs.push(dir);
+    let now = 1000;
+    const engine = new PetEngine({ storageDir: dir, now: () => now });
+    await engine.init();
+
+    engine.setSimulatedEnergyPct(0);
+    for (let i = 0; i < 20; i++) {
+      now += 250;
+      const snap = engine.tick();
+      expect(snap.state).toBe('sleeping');
+      expect(snap.needs.energy).toBe(0);
+      expect(snap.pendingExhaustionPrompt?.reason).toBe('energy');
+    }
+  });
+
+  it('depletes workDurationMinutes: 100 cleanly across 24,000 4-FPS ticks without premature rounding sleep', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-full-depletion-'));
+    tempDirs.push(dir);
+    let now = 1000;
+    const engine = new PetEngine({ storageDir: dir, now: () => now });
+    await engine.init();
+
+    await engine.dispatchCareAction({
+      type: 'update_config',
+      patch: { workDurationMinutes: 100 },
+    });
+    engine.dispatchAgentEvent({ type: 'thinking_start' });
+
+    for (let i = 0; i < 23_999; i++) {
+      now += 250;
+      const snap = engine.tick();
+      expect(snap.state).toBe('thinking');
+      expect(snap.pendingExhaustionPrompt).toBeNull();
+    }
+
+    now += 250;
+    const finalSnap = engine.tick();
+    expect(finalSnap.needs.energy).toBe(0);
+    expect(finalSnap.state).toBe('sleeping');
+    expect(finalSnap.pendingExhaustionPrompt?.reason).toBe('energy');
+  });
+
+  it('syncs tokenBudget override across update_config and flush/reload', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-token-budget-sync-'));
+    tempDirs.push(dir);
+    let now = 1000;
+    const engine = new PetEngine({ storageDir: dir, now: () => now });
+    await engine.init();
+
+    engine.dispatchAgentEvent({ type: 'token_usage', tokensUsed: 120_000, tokenBudget: 150_000 });
+    expect(engine.getSnapshot().tokens.budget).toBe(150_000);
+
+    await engine.dispatchCareAction({
+      type: 'update_config',
+      patch: { workDurationMinutes: 300 },
+    });
+    expect(engine.getSnapshot().tokens.budget).toBe(150_000);
+    await engine.flush();
+
+    const reloaded = new PetEngine({ storageDir: dir, now: () => now });
+    await reloaded.init();
+    expect(reloaded.getSnapshot().tokens.budget).toBe(150_000);
+  });
+
+  it('handles 7x tool_result errors into sick, tool_result clearing, and prompt_submitted -> thinking', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tool-sick-'));
+    tempDirs.push(dir);
+    let now = 1000;
+    const engine = new PetEngine({ storageDir: dir, now: () => now });
+    await engine.init();
+
+    engine.dispatchAgentEvent({ type: 'prompt_submitted', charCount: 50, attachedFiles: 0 });
+    expect(engine.getSnapshot().state).toBe('eating');
+    engine.dispatchAgentEvent({ type: 'thinking_start' });
+    expect(engine.getSnapshot().state).toBe('thinking');
+
+    now += 2000;
+    engine.dispatchAgentEvent({ type: 'tool_write', target: 'src/x.ts' });
+    expect(engine.getSnapshot().state).toBe('writing');
+    engine.dispatchAgentEvent({ type: 'tool_result', ok: true });
+    expect(engine.getSnapshot().state).toBe('idle');
+
+    for (let i = 0; i < 7; i++) {
+      engine.dispatchAgentEvent({ type: 'tool_result', ok: false, summary: `err-${i}` });
+    }
+    expect(engine.getSnapshot().needs.health).toBe(40);
+    expect(engine.getSnapshot().state).toBe('sick');
+  });
+
+  it('ignores confirm_handoff when no prompt is pending and dismisses simultaneous token+energy alerts on accept', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-confirm-guard-'));
+    tempDirs.push(dir);
+    let now = 1000;
+    const engine = new PetEngine({ storageDir: dir, now: () => now });
+    await engine.init();
+
+    // No pending prompt -> no-op, does not dismiss future token prompt or sleep
+    const noop = await engine.dispatchCareAction({ type: 'confirm_handoff', accepted: true });
+    expect(noop.handoffPath).toBeUndefined();
+    expect(noop.message).toContain('Nenhum alerta');
+    expect(engine.getSnapshot().state).toBe('idle');
+
+    engine.dispatchAgentEvent({ type: 'token_usage', tokensUsed: 180_000 });
+    expect(engine.getSnapshot().pendingExhaustionPrompt?.reason).toBe('tokens');
+
+    // Simultaneous token + energy exhaustion
+    engine.setSimulatedEnergyPct(0);
+    const res = await engine.dispatchCareAction({ type: 'confirm_handoff', accepted: true });
+    expect(res.handoffPath).toBeDefined();
+    expect(engine.getSnapshot().pendingExhaustionPrompt).toBeNull();
+    expect(engine.getSnapshot().state).toBe('sleeping');
+  });
+
+  it('serializes concurrent switch_pet calls, paces fps<4 frames, skips drain during P4 exercise, and deduplicates token_usage logs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-concurrent-pacing-'));
+    const petsDir = mkdtempSync(join(tmpdir(), 'petcode-slow-pets-'));
+    tempDirs.push(dir, petsDir);
+
+    const slowSnoopy: PetAsset = {
+      ...makeDistinctSnoopyAsset(),
+      states: {
+        idle: {
+          fps: 2, // frameDiv = 2 ticks per frame
+          loop: true,
+          frames: [makeSolidFrame(2), makeSolidFrame(4), makeSolidFrame(6)],
+        },
+      },
+    };
+    const coelhoAsset: PetAsset = { ...slowSnoopy, id: 'coelho', name: 'Coelho', species: 'rabbit' };
+    const gatoAsset: PetAsset = { ...slowSnoopy, id: 'gato', name: 'Gato', species: 'cat' };
+    writeFileSync(join(petsDir, 'snoopy.pet.json'), JSON.stringify(slowSnoopy), 'utf8');
+    writeFileSync(join(petsDir, 'coelho.pet.json'), JSON.stringify(coelhoAsset), 'utf8');
+    writeFileSync(join(petsDir, 'gato.pet.json'), JSON.stringify(gatoAsset), 'utf8');
+
+    let now = 1000;
+    const engine = new PetEngine({ storageDir: dir, petsDir, now: () => now });
+    await engine.init();
+
+    // Frame pacing at fps = 2 (2 ticks per frame, starting with full 2 ticks on frame 0)
+    const frame0 = engine.getSnapshot().frameAsciiLines;
+    now += 250;
+    expect(engine.tick().frameAsciiLines).toEqual(frame0);
+    now += 250;
+    const frame1 = engine.tick().frameAsciiLines;
+    expect(frame1).not.toEqual(frame0);
+
+    // Concurrent switch_pet calls resolve in dispatch order
+    await Promise.all([
+      engine.dispatchCareAction({ type: 'switch_pet', petId: 'coelho' }),
+      engine.dispatchCareAction({ type: 'switch_pet', petId: 'gato' }),
+    ]);
+    expect(engine.getSnapshot().petId).toBe('gato');
+    expect(engine.getSnapshot().petName).toBe('Gato');
+
+    // P4 autonomous exercising at idleElapsed = 22.5s must NOT drain energy
+    const energyBeforeAutonomy = engine.getSnapshot().needs.energy;
+    now += 22_500;
+    const autoSnap = engine.tick();
+    expect(autoSnap.state).toBe('exercising');
+    expect(autoSnap.needs.energy).toBe(energyBeforeAutonomy);
+
+    // Consecutive token_usage events deduplicate in handoff recentEvents; touchedFiles caps at 200
+    for (let i = 1; i <= 205; i++) {
+      engine.dispatchAgentEvent({ type: 'tool_read', target: `  src/file-${i}.ts  ` });
+    }
+    for (let i = 0; i < 10; i++) {
+      engine.dispatchAgentEvent({ type: 'token_usage', tokensUsed: 180_000 + i });
+    }
+    const handoffRes = await engine.dispatchCareAction({ type: 'confirm_handoff', accepted: true });
+    const md = readFileSync(handoffRes.handoffPath!, 'utf8');
+    expect(md).not.toContain('src/file-1.ts');
+    expect(md).toContain('src/file-205.ts');
+    const tokenLines = md.split('\n').filter((l) => l.includes('[token_usage]'));
+    expect(tokenLines).toHaveLength(1);
+    expect(md).toContain('180009');
+  });
 });
