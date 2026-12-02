@@ -20,9 +20,23 @@ type NumericConfigField =
   | 'exhaustionThresholdPct'
   | 'autonomyIdleSeconds';
 
+export interface CommandSpec {
+  name: string;
+  takesArgs: boolean;
+  description: string;
+  sampleArg?: string;
+}
+
+export interface ConfigFieldSpec {
+  key: string;
+  field: NumericConfigField;
+  description: string;
+}
+
 interface ConfigFieldDescriptor {
   field: NumericConfigField;
   schema: z.ZodType<number>;
+  description: string;
   errorMessage: string;
   precheck?: (num: number) => string | null;
   transform?: (num: number) => number;
@@ -51,6 +65,7 @@ const CONFIG_FIELDS = new Map<string, ConfigFieldDescriptor>([
     {
       field: 'workDurationMinutes',
       schema: PetCodeConfigSchema.shape.workDurationMinutes,
+      description: 'Duração do turno em horas (ex: 8)',
       errorMessage: 'workHours inválido para workDurationMinutes (1..1440).',
       precheck: (num) => {
         const rawMinutes = num * 60;
@@ -66,6 +81,7 @@ const CONFIG_FIELDS = new Map<string, ConfigFieldDescriptor>([
     {
       field: 'workDurationMinutes',
       schema: PetCodeConfigSchema.shape.workDurationMinutes,
+      description: 'Duração do turno em minutos (1..1440)',
       errorMessage: 'workMinutes deve ser um inteiro entre 1 e 1440.',
     },
   ],
@@ -74,6 +90,7 @@ const CONFIG_FIELDS = new Map<string, ConfigFieldDescriptor>([
     {
       field: 'tokenBudget',
       schema: PetCodeConfigSchema.shape.tokenBudget,
+      description: 'Orçamento de tokens (>= 1000)',
       errorMessage: 'tokenBudget deve ser um inteiro >= 1000.',
     },
   ],
@@ -82,6 +99,7 @@ const CONFIG_FIELDS = new Map<string, ConfigFieldDescriptor>([
     {
       field: 'exhaustionThresholdPct',
       schema: PetCodeConfigSchema.shape.exhaustionThresholdPct,
+      description: 'Alerta de exaustão em % (10..99)',
       errorMessage: 'exhaustionPct deve ser um inteiro entre 10 e 99.',
     },
   ],
@@ -90,10 +108,39 @@ const CONFIG_FIELDS = new Map<string, ConfigFieldDescriptor>([
     {
       field: 'autonomyIdleSeconds',
       schema: PetCodeConfigSchema.shape.autonomyIdleSeconds,
+      description: 'Tempo ocioso para autonomia (3..300s)',
       errorMessage: 'autonomySeconds deve ser um inteiro entre 3 e 300.',
     },
   ],
 ]);
+
+/** Canonical command catalog shared between parser and interactive autocomplete. */
+export const COMMAND_SPECS: readonly CommandSpec[] = [
+  { name: '/feed', takesArgs: true, description: 'Alimentar pet com texto ou @arquivo', sampleArg: '@src/index.ts' },
+  { name: '/water', takesArgs: false, description: 'Dar água (+hidratação)' },
+  { name: '/bath', takesArgs: false, description: 'Dar banho (+higiene 100%)' },
+  { name: '/play', takesArgs: false, description: 'Brincar (+humor)' },
+  { name: '/pet', takesArgs: false, description: 'Fazer carinho (+humor)' },
+  { name: '/sleep', takesArgs: false, description: 'Colocar pet para dormir' },
+  { name: '/wake', takesArgs: false, description: 'Acordar pet / iniciar novo turno' },
+  { name: '/heal', takesArgs: false, description: 'Medicar pet (+saúde)' },
+  { name: '/switch-pet', takesArgs: true, description: 'Trocar espécie do pet', sampleArg: 'snoopy' },
+  { name: '/config', takesArgs: true, description: 'Ajustar turno, tokens e autonomia', sampleArg: 'workHours=8' },
+  { name: '/sim', takesArgs: true, description: 'Simular eventos de agente', sampleArg: 'thinking' },
+  { name: '/status', takesArgs: false, description: 'Exibir resumo atual do pet' },
+  { name: '/help', takesArgs: false, description: 'Listar comandos disponíveis' },
+  { name: '/quit', takesArgs: false, description: 'Salvar estado e sair' },
+  { name: '/exit', takesArgs: false, description: 'Sair do PetCode' },
+];
+
+/** Canonical `/config` field specs derived from CONFIG_FIELDS. */
+export const CONFIG_FIELD_SPECS: readonly ConfigFieldSpec[] = [...CONFIG_FIELDS.entries()].map(
+  ([key, desc]) => ({
+    key,
+    field: desc.field,
+    description: desc.description,
+  })
+);
 
 const CONFIG_USAGE =
   'Use: /config workHours=8 workMinutes=480 tokenBudget=200000 exhaustionPct=85 autonomySeconds=10';
