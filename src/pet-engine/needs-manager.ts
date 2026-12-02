@@ -12,19 +12,21 @@ export interface PersistedNeedsState {
 }
 
 /** Default starting vital needs for a newly initialized pet. */
-export const INITIAL_NEEDS: PetNeeds = {
+export const INITIAL_NEEDS: Readonly<PetNeeds> = Object.freeze({
   energy: 100,
   hunger: 85,
   hygiene: 90,
   hydration: 90,
   mood: 80,
   health: 100,
-};
+});
+
+const ZERO_EPSILON = 1e-9;
 
 function clampNeed(n: number, fallback = 0): number {
   const finite = Number.isFinite(n) ? n : fallback;
   const clamped = Math.max(0, Math.min(100, finite));
-  return clamped === 0 ? 0 : clamped;
+  return clamped < ZERO_EPSILON ? 0 : clamped;
 }
 
 function roundNeedDisplay(n: number): number {
@@ -33,17 +35,21 @@ function roundNeedDisplay(n: number): number {
 }
 
 function sanitizeConfig(config: PetCodeConfig): PetCodeConfig {
+  const workDurationMinutes = Number.isFinite(config.workDurationMinutes)
+    ? Math.max(1, Math.min(1440, Math.round(config.workDurationMinutes)))
+    : DEFAULT_CONFIG.workDurationMinutes;
+  const tokenBudget = Number.isFinite(config.tokenBudget)
+    ? Math.max(1000, Math.round(config.tokenBudget))
+    : DEFAULT_CONFIG.tokenBudget;
+  const exhaustionThresholdPct = Number.isFinite(config.exhaustionThresholdPct)
+    ? Math.max(10, Math.min(99, Math.round(config.exhaustionThresholdPct)))
+    : DEFAULT_CONFIG.exhaustionThresholdPct;
+
   return {
     ...config,
-    workDurationMinutes: Number.isFinite(config.workDurationMinutes)
-      ? Math.max(1, config.workDurationMinutes)
-      : DEFAULT_CONFIG.workDurationMinutes,
-    tokenBudget: Number.isFinite(config.tokenBudget)
-      ? Math.max(1000, config.tokenBudget)
-      : DEFAULT_CONFIG.tokenBudget,
-    exhaustionThresholdPct: Number.isFinite(config.exhaustionThresholdPct)
-      ? Math.max(10, Math.min(99, config.exhaustionThresholdPct))
-      : DEFAULT_CONFIG.exhaustionThresholdPct,
+    workDurationMinutes,
+    tokenBudget,
+    exhaustionThresholdPct,
   };
 }
 
@@ -80,6 +86,7 @@ export class NeedsManager {
         : 0;
     this.dismissedTokenAlert = Boolean(initial?.dismissedTokenAlert);
     this.dismissedEnergyAlert = Boolean(initial?.dismissedEnergyAlert);
+    this.syncTokenAlertState();
   }
 
   /** Replace active configuration with cloned and safe-clamped values. */
@@ -171,7 +178,7 @@ export class NeedsManager {
           Number.isFinite(event.tokenBudget) &&
           event.tokenBudget >= 1000
         ) {
-          this.config.tokenBudget = event.tokenBudget;
+          this.config.tokenBudget = Math.round(event.tokenBudget);
         }
         this.syncTokenAlertState();
         break;

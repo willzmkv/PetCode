@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DEFAULT_CONFIG } from '../src/contracts/config';
+import { DEFAULT_CONFIG, type PetCodeConfig } from '../src/contracts/config';
 import { INITIAL_NEEDS, NeedsManager, type PersistedNeedsState } from '../src/pet-engine/needs-manager';
 import { PetStorage } from '../src/pet-engine/storage';
 
@@ -189,5 +189,79 @@ describe('PetStorage', () => {
     rmSync(blockingPath, { force: true });
     await storage.saveConfig({ ...DEFAULT_CONFIG, activePet: 'coelho' });
     expect((await storage.loadConfig()).activePet).toBe('coelho');
+  });
+
+  it('rejects invalid payloads in saveConfig/saveState without overwriting valid files on disk', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-invalid-save-'));
+    tempDirs.push(dir);
+    const storage = new PetStorage(dir);
+
+    const validConfig: PetCodeConfig = { ...DEFAULT_CONFIG, activePet: 'gato', workDurationMinutes: 120 };
+    const validState: PersistedNeedsState = {
+      needs: { ...INITIAL_NEEDS, energy: 65 },
+      tokensUsed: 5000,
+      consecutiveErrors: 1,
+      dismissedTokenAlert: false,
+      dismissedEnergyAlert: false,
+    };
+    await storage.saveConfig(validConfig);
+    await storage.saveState(validState);
+
+    await expect(
+      storage.saveConfig({ ...DEFAULT_CONFIG, workDurationMinutes: 0 })
+    ).rejects.toThrow();
+    await expect(
+      storage.saveState({
+        ...validState,
+        needs: { ...INITIAL_NEEDS, energy: -5 },
+      })
+    ).rejects.toThrow();
+
+    expect(await storage.loadConfig()).toEqual(validConfig);
+    const loadedState: PersistedNeedsState = await storage.loadState();
+    expect(loadedState).toEqual(validState);
+  });
+
+  it('creates only one .corrupt.bak across concurrent corrupt loads and avoids clobbering concurrent valid saves', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-concurrent-load-'));
+    tempDirs.push(dir);
+    const storage = new PetStorage(dir);
+
+    // Concurrent corrupt loads should emit only one backup
+    writeFileSync(join(dir, 'config.json'), '{bad json', 'utf8');
+    const [c1, c2, c3] = await Promise.all([
+      storage.loadConfig(),
+      storage.loadConfig(),
+      storage.loadConfig(),
+    ]);
+    expect(c1).toEqual(DEFAULT_CONFIG);
+    expect(c2).toEqual(DEFAULT_CONFIG);
+    expect(c3).toEqual(DEFAULT_CONFIG);
+    expect(readdirSync(dir).filter((f) => f.startsWith('config.json.') && f.endsWith('.corrupt.bak'))).toHaveLength(1);
+
+    // Concurrent corrupt load + valid save must not clobber the valid saved state
+    writeFileSync(join(dir, 'state.json'), '{bad state', 'utf8');
+    const targetState: PersistedNeedsState = {
+      needs: { ...INITIAL_NEEDS, energy: 42 },
+      tokensUsed: 9000,
+      consecutiveErrors: 2,
+      dismissedTokenAlert: false,
+      dismissedEnergyAlert: false,
+    };
+    const [loaded] = await Promise.all([storage.loadState(), storage.saveState(targetState)]);
+    const finalState = await storage.loadState();
+    expect(finalState).toEqual(targetState);
+    expect(loaded.needs.energy === 100 || loaded.needs.energy === 42).toBe(true);
+  });
+
+  it('propagates non-ENOENT filesystem errors like EISDIR instead of overwriting directories as corrupt JSON', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-eisdir-'));
+    tempDirs.push(dir);
+    const storage = new PetStorage(dir);
+
+    mkdirSync(join(dir, 'config.json'));
+    await expect(storage.loadConfig()).rejects.toThrow();
+    expect(readdirSync(dir).some((f) => f.includes('.corrupt.bak'))).toBe(false);
+    expect(existsSync(join(dir, 'config.json'))).toBe(true);
   });
 });

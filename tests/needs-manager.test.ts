@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { DEFAULT_CONFIG } from '../src/contracts/config';
+import type { PetSpeciesId } from '../src/contracts/pet';
 import { writeHandoffReport } from '../src/pet-engine/handoff-writer';
 import { INITIAL_NEEDS, NeedsManager } from '../src/pet-engine/needs-manager';
 
@@ -270,6 +271,86 @@ describe('NeedsManager', () => {
     for (let i = 0; i < 240; i++) sleeping.advanceTime(dtMinutes, false, true);
     expect(sleeping.getNeeds().energy).toBeCloseTo(25, 2);
   });
+
+  it('snaps IEEE-754 near-zero energy residuals to 0 after 14,400 ticks at 60m workDuration and recovers on wake', () => {
+    const nm = new NeedsManager({ ...DEFAULT_CONFIG, workDurationMinutes: 60 });
+    const dtMinutes = 0.25 / 60;
+    for (let i = 0; i < 14_400; i++) {
+      nm.advanceTime(dtMinutes, true, false);
+    }
+
+    expect(nm.serialize().needs.energy).toBe(0);
+    expect(nm.getNeeds().energy).toBe(0);
+    expect(nm.getPendingExhaustionPrompt('Snoopy')?.reason).toBe('energy');
+
+    nm.applyCareAction({ type: 'wake' });
+    expect(nm.getNeeds().energy).toBe(100);
+    expect(nm.getPendingExhaustionPrompt('Snoopy')).toBeNull();
+  });
+
+  it('freezes INITIAL_NEEDS, aligns sanitizeConfig to schema bounds, and syncs token alert on construction', () => {
+    expect(Object.isFrozen(INITIAL_NEEDS)).toBe(true);
+
+    const nm = new NeedsManager(
+      {
+        ...DEFAULT_CONFIG,
+        workDurationMinutes: 2000.7,
+        tokenBudget: 1500.6,
+        exhaustionThresholdPct: 84.6,
+      },
+      {
+        tokensUsed: 1200, // 80% of 1501 < 85%
+        dismissedTokenAlert: true,
+      }
+    );
+
+    expect(nm.getWorkTimer().workDurationMinutes).toBe(1440);
+    expect(nm.getTokens().budget).toBe(1501);
+    expect(nm.getTokens().thresholdPct).toBe(85);
+    // Stale dismissedTokenAlert was reset by constructor syncTokenAlertState()
+    expect(nm.serialize().dismissedTokenAlert).toBe(false);
+
+    nm.applyAgentEvent({ type: 'token_usage', tokensUsed: 1280, tokenBudget: 1500.4 });
+    expect(nm.getTokens().budget).toBe(1500);
+    expect(nm.getPendingExhaustionPrompt('Snoopy')?.reason).toBe('tokens');
+
+    // Fractional low bounds also round & clamp cleanly
+    const roundedLow = new NeedsManager({
+      ...DEFAULT_CONFIG,
+      workDurationMinutes: 1.4,
+      tokenBudget: Number.NaN,
+      exhaustionThresholdPct: Number.POSITIVE_INFINITY,
+    });
+    expect(roundedLow.getWorkTimer().workDurationMinutes).toBe(1);
+    expect(roundedLow.getTokens().budget).toBe(DEFAULT_CONFIG.tokenBudget);
+    expect(roundedLow.getTokens().thresholdPct).toBe(DEFAULT_CONFIG.exhaustionThresholdPct);
+  });
+
+  it('handles NaN and negative inputs safely and prioritizes token exhaustion before energy exhaustion', () => {
+    const nm = new NeedsManager(
+      { ...DEFAULT_CONFIG, tokenBudget: 1000, exhaustionThresholdPct: 85 },
+      { needs: { ...INITIAL_NEEDS, hunger: 40 } }
+    );
+
+    nm.applyCareAction({ type: 'feed', charCount: Number.NaN, attachedFiles: -3 });
+    expect(nm.getNeeds().hunger).toBe(45); // treated as 0 chars, 0 files -> +5
+
+    nm.applyAgentEvent({ type: 'token_usage', tokensUsed: 900, tokenBudget: Number.NaN });
+    nm.applyAgentEvent({ type: 'token_usage', tokensUsed: Number.NaN });
+    expect(nm.getTokens().used).toBe(900);
+    expect(nm.getTokens().budget).toBe(1000);
+
+    nm.setSimulatedEnergyPct(Number.NaN);
+    expect(nm.getNeeds().energy).toBe(100);
+
+    // Trigger both token and energy exhaustion simultaneously
+    nm.setSimulatedEnergyPct(0);
+    expect(nm.getPendingExhaustionPrompt('Snoopy')?.reason).toBe('tokens');
+    nm.dismissExhaustion('tokens');
+    expect(nm.getPendingExhaustionPrompt('Snoopy')?.reason).toBe('energy');
+    nm.dismissExhaustion('energy');
+    expect(nm.getPendingExhaustionPrompt('Snoopy')).toBeNull();
+  });
 });
 
 describe('writeHandoffReport', () => {
@@ -344,5 +425,57 @@ describe('writeHandoffReport', () => {
     expect(secondContent).not.toContain('- event-5\n');
     expect(secondContent).toContain('- event-6');
     expect(secondContent).toContain('- event-20');
+    expect(secondContent).toContain(`- **Tokens**: ${nm.getTokens().used} / ${nm.getTokens().budget} (${nm.getTokens().percentUsed}%)`);
+  });
+
+  it('supports concurrent Promise.all writes, dynamic backtick fencing, header sanitization, local+ISO date, and NaN guards', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-handoff-concurrent-'));
+    tempDirs.push(dir);
+    const now = new Date(2026, 11, 1, 16, 45, 9);
+
+    const paths = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        writeHandoffReport(dir, {
+          petId: 'snoopy\n# Injected' as unknown as PetSpeciesId,
+          petName: 'Snoopy\nLine',
+          reason: 'energy',
+          needs: {
+            energy: Number.NaN,
+            hunger: 50,
+            hygiene: 60,
+            hydration: 70,
+            mood: 80,
+            health: 90,
+          },
+          workTimer: {
+            workDurationMinutes: Number.NaN,
+            remainingMinutes: Number.NaN,
+            percentRemaining: Number.NaN,
+          },
+          tokens: {
+            used: Number.NaN,
+            budget: Number.NaN,
+            percentUsed: Number.NaN,
+            thresholdPct: 85,
+          },
+          recentEvents: ['   ', '\n\n', `evento\r\nlinha ${idx}`],
+          touchedFiles: ['   ', '`weird`file.ts', 'plain\nname.ts'],
+          now,
+        })
+      )
+    );
+
+    expect(new Set(paths).size).toBe(5);
+    const content = readFileSync(paths[0], 'utf8');
+    expect(content).not.toContain('\r\n');
+    expect(content).not.toContain('\n# Injected');
+    expect(content).toContain('# PetCode Handoff — Snoopy Line (snoopy___Injected)');
+    expect(content).toContain(`2026-12-01 16:45:09 (${now.toISOString()})`);
+    expect(content).toContain('- **Tokens**: 0 / 0 (0%)');
+    expect(content).toContain('- **Energia**: 0% (0 min restantes de 0 min)');
+    expect(content).toContain('- `` `weird`file.ts ``');
+    expect(content).toContain('- `plain name.ts`');
+    expect(content).not.toContain('\n- \n');
+    expect(content).not.toContain('\n- ``\n');
   });
 });

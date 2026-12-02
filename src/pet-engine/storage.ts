@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
@@ -27,6 +26,10 @@ export const PersistedNeedsStateSchema = z.object({
 let writeSeq = 0;
 let backupSeq = 0;
 
+function isErrorWithCode(err: unknown, code: string): boolean {
+  return typeof err === 'object' && err !== null && 'code' in err && err.code === code;
+}
+
 function cloneDefaultConfig(): PetCodeConfig {
   return { ...DEFAULT_CONFIG };
 }
@@ -43,7 +46,7 @@ function cloneInitialState(): PersistedNeedsState {
 
 /** Atomic JSON storage for PetCode configuration and vital state under `.petcode/`. */
 export class PetStorage {
-  private readonly writeQueues = new Map<string, Promise<void>>();
+  private readonly fileQueues = new Map<string, Promise<void>>();
 
   constructor(private readonly baseDir: string = join(process.cwd(), '.petcode')) {}
 
@@ -52,33 +55,63 @@ export class PetStorage {
     return this.baseDir;
   }
 
-  private enqueueWrite(filePath: string, task: () => Promise<void>): Promise<void> {
-    const prev = this.writeQueues.get(filePath) ?? Promise.resolve();
+  private enqueueOp<T>(filePath: string, task: () => Promise<T>): Promise<T> {
+    const prev = this.fileQueues.get(filePath) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(task);
     const tracked = next
-      .catch(() => undefined)
+      .then(
+        () => undefined,
+        () => undefined
+      )
       .finally(() => {
-        if (this.writeQueues.get(filePath) === tracked) {
-          this.writeQueues.delete(filePath);
+        if (this.fileQueues.get(filePath) === tracked) {
+          this.fileQueues.delete(filePath);
         }
       });
-    this.writeQueues.set(filePath, tracked);
+    this.fileQueues.set(filePath, tracked);
     return next;
+  }
+
+  private async writeSerializedAtomic(filePath: string, serialized: string): Promise<void> {
+    await mkdir(this.baseDir, { recursive: true });
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.${++writeSeq}.tmp`;
+    try {
+      await writeFile(tmp, serialized, 'utf8');
+      await rename(tmp, filePath);
+    } catch (err) {
+      await unlink(tmp).catch(() => undefined);
+      throw err;
+    }
   }
 
   private atomicWriteJson(filePath: string, data: unknown): Promise<void> {
     const serialized = JSON.stringify(data, null, 2) + '\n';
-    return this.enqueueWrite(filePath, async () => {
-      await mkdir(this.baseDir, { recursive: true });
-      const tmp = `${filePath}.${process.pid}.${Date.now()}.${++writeSeq}.tmp`;
-      try {
-        await writeFile(tmp, serialized, 'utf8');
-        await rename(tmp, filePath);
-      } catch (err) {
-        await unlink(tmp).catch(() => undefined);
-        throw err;
+    return this.enqueueOp(filePath, () => this.writeSerializedAtomic(filePath, serialized));
+  }
+
+  private async tryReadAndValidate<T>(
+    filePath: string,
+    validate: (v: unknown) => T
+  ): Promise<{ status: 'ok'; value: T } | { status: 'missing' } | { status: 'corrupt' }> {
+    let content: string;
+    try {
+      content = await readFile(filePath, 'utf8');
+    } catch (err) {
+      if (isErrorWithCode(err, 'ENOENT')) {
+        return { status: 'missing' };
       }
-    });
+      throw err;
+    }
+
+    try {
+      const raw: unknown = JSON.parse(content);
+      return { status: 'ok', value: validate(raw) };
+    } catch (err) {
+      if (err instanceof SyntaxError || err instanceof z.ZodError) {
+        return { status: 'corrupt' };
+      }
+      throw err;
+    }
   }
 
   private async readSafeJson<T>(
@@ -87,23 +120,20 @@ export class PetStorage {
     createFallback: () => T
   ): Promise<T> {
     const filePath = join(this.baseDir, fileName);
-    const pendingWrite = this.writeQueues.get(filePath);
-    if (pendingWrite) {
-      await pendingWrite.catch(() => undefined);
-    }
+    return this.enqueueOp(filePath, async () => {
+      const current = await this.tryReadAndValidate(filePath, validate);
+      if (current.status === 'ok') return current.value;
+      if (current.status === 'missing') return createFallback();
 
-    if (!existsSync(filePath)) return createFallback();
-
-    try {
-      const raw: unknown = JSON.parse(await readFile(filePath, 'utf8'));
-      return validate(raw);
-    } catch {
       const backup = join(this.baseDir, `${fileName}.${Date.now()}.${++backupSeq}.corrupt.bak`);
-      await rename(filePath, backup).catch(() => undefined);
+      await rename(filePath, backup).catch((err) => {
+        if (!isErrorWithCode(err, 'ENOENT')) throw err;
+      });
       const fallback = createFallback();
-      await this.atomicWriteJson(filePath, fallback).catch(() => undefined);
+      const serialized = JSON.stringify(fallback, null, 2) + '\n';
+      await this.writeSerializedAtomic(filePath, serialized);
       return createFallback();
-    }
+    });
   }
 
   /** Load and validate `config.json`, backing up and resetting corrupt files safely. */
@@ -122,7 +152,7 @@ export class PetStorage {
   }
 
   /** Load and validate `state.json`, backing up and resetting corrupt files safely. */
-  async loadState(): Promise<Partial<PersistedNeedsState>> {
+  async loadState(): Promise<PersistedNeedsState> {
     return this.readSafeJson<PersistedNeedsState>(
       'state.json',
       (v) => PersistedNeedsStateSchema.parse(v),
