@@ -11,6 +11,36 @@ function stripControlChars(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
 }
 
+interface ChunkSplitResult {
+  completedLines: string[];
+  remainder: string;
+  trailingCr: boolean;
+}
+
+/**
+ * Split a chunk into complete lines while collapsing CRLF pairs split across
+ * adjacent chunk boundaries (`\r` at end of chunk 1 + `\n` at start of chunk 2).
+ */
+function splitChunkLines(
+  prefix: string,
+  rawChunk: string,
+  hadTrailingCr: boolean
+): ChunkSplitResult {
+  const normalized =
+    hadTrailingCr && rawChunk.startsWith('\n') ? rawChunk.slice(1) : rawChunk;
+  if (normalized.length === 0) {
+    return { completedLines: [], remainder: prefix, trailingCr: false };
+  }
+  const trailingCr = normalized.endsWith('\r');
+  const parts = (prefix + normalized).split(/\r\n|\r|\n/);
+  const remainder = parts.pop() ?? '';
+  return {
+    completedLines: parts.map(stripControlChars),
+    remainder: stripControlChars(remainder),
+    trailingCr,
+  };
+}
+
 /** Interactive single-line command/prompt input with piped non-TTY fallback support. */
 export const CommandInput: React.FC<CommandInputProps> = ({
   placeholder = 'Digite /help ou prompt...',
@@ -19,6 +49,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
 }) => {
   const [value, setValue] = useState('');
   const valueRef = useRef('');
+  const pendingCrRef = useRef(false);
   const onSubmitRef = useRef(onSubmit);
   const onInputEndRef = useRef(onInputEnd);
   const { isRawModeSupported, stdin } = useStdin();
@@ -32,12 +63,14 @@ export const CommandInput: React.FC<CommandInputProps> = ({
       if (key.return) {
         const current = valueRef.current;
         valueRef.current = '';
+        pendingCrRef.current = true;
         setValue('');
         onSubmitRef.current(current);
         return;
       }
 
       if (key.backspace || key.delete) {
+        pendingCrRef.current = false;
         const chars = [...valueRef.current];
         if (chars.length > 0) {
           const next = chars.slice(0, -1).join('');
@@ -47,19 +80,27 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         return;
       }
 
-      if (!key.ctrl && !key.meta && input) {
-        const parts = input.split(/\r\n|\r|\n/);
-        for (let i = 0; i < parts.length - 1; i += 1) {
-          const line = valueRef.current + stripControlChars(parts[i]);
-          valueRef.current = '';
-          setValue('');
-          onSubmitRef.current(line);
+      if (key.ctrl || key.meta) {
+        pendingCrRef.current = false;
+        return;
+      }
+
+      if (input) {
+        const split = splitChunkLines(valueRef.current, input, pendingCrRef.current);
+        pendingCrRef.current = split.trailingCr;
+
+        if (split.completedLines.length > 0) {
+          valueRef.current = split.remainder;
+          setValue(split.remainder);
+          for (const line of split.completedLines) {
+            onSubmitRef.current(line);
+          }
+          return;
         }
-        const tail = stripControlChars(parts[parts.length - 1]);
-        if (tail.length > 0) {
-          const next = valueRef.current + tail;
-          valueRef.current = next;
-          setValue(next);
+
+        if (split.remainder !== valueRef.current) {
+          valueRef.current = split.remainder;
+          setValue(split.remainder);
         }
       }
     },
@@ -71,18 +112,22 @@ export const CommandInput: React.FC<CommandInputProps> = ({
     if (rawModeActive) return;
 
     let pipeBuffer = '';
+    let pipePendingCr = false;
+
     const onData = (chunk: Buffer | string) => {
-      pipeBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
-      const lines = pipeBuffer.split(/\r\n|\r|\n/);
-      pipeBuffer = lines.pop() ?? '';
-      for (const line of lines) {
-        onSubmitRef.current(stripControlChars(line));
+      const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const split = splitChunkLines(pipeBuffer, text, pipePendingCr);
+      pipeBuffer = split.remainder;
+      pipePendingCr = split.trailingCr;
+      for (const line of split.completedLines) {
+        onSubmitRef.current(line);
       }
     };
 
     const onEnd = () => {
+      pipePendingCr = false;
       if (pipeBuffer.length > 0) {
-        const remaining = stripControlChars(pipeBuffer);
+        const remaining = pipeBuffer;
         pipeBuffer = '';
         onSubmitRef.current(remaining);
       }
@@ -97,6 +142,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
     return () => {
       stdin.off('data', onData);
       stdin.off('end', onEnd);
+      stdin.pause();
     };
   }, [rawModeActive, stdin]);
 

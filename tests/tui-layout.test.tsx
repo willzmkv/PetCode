@@ -2,14 +2,18 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { PassThrough } from 'node:stream';
+import { render as inkRender } from 'ink';
 import { cleanup, render } from 'ink-testing-library';
 import React from 'react';
 import type { PetSnapshot } from '../src/contracts/events';
+import { main } from '../src/index';
 import { PetEngine } from '../src/pet-engine/pet-engine';
 import { App } from '../src/tui/App';
 import { CommandInput } from '../src/tui/components/CommandInput';
-import { EventStream } from '../src/tui/components/EventStream';
+import { EventStream, type LogEntry } from '../src/tui/components/EventStream';
 import { ExhaustionBanner } from '../src/tui/components/ExhaustionBanner';
+import { PetLcdPanel } from '../src/tui/components/PetLcdPanel';
 import { PetSidebar } from '../src/tui/components/PetSidebar';
 import { StatusBars } from '../src/tui/components/StatusBars';
 import { TopDock } from '../src/tui/components/TopDock';
@@ -123,14 +127,24 @@ describe('TUI Layout A', () => {
     expect(out).toContain('TOKENS [██████] 100%');
   });
 
-  it('renders PetSidebar with pet name, state label, and status bars', () => {
+  it('renders PetSidebar with pet name, state label, status bars, and 48-col aligned hints', () => {
     const { lastFrame } = render(<PetSidebar snapshot={mockSnap} />);
     const out = lastFrame() ?? '';
     expect(out).toContain('SNOOPY');
     expect(out).toContain('Pensando...');
     expect(out).toContain('ENERGIA');
     expect(out).toContain('TOKENS');
-    expect(out).toContain('/feed');
+    expect(out).toContain('/feed /water /bath /play /pet /sleep /wake /heal');
+    expect(out).toContain('/switch-pet /config /sim /status /help /quit');
+  });
+
+  it('renders shared PetLcdPanel with optional footerLines', () => {
+    const { lastFrame } = render(
+      <PetLcdPanel snapshot={mockSnap} footerLines={['linha-rodape']} />
+    );
+    const out = lastFrame() ?? '';
+    expect(out).toContain('SNOOPY');
+    expect(out).toContain('linha-rodape');
   });
 
   it('renders TopDock with pet name, state label, and status bars', () => {
@@ -151,17 +165,27 @@ describe('TUI Layout A', () => {
     expect(out).toContain('[S/n]');
   });
 
-  it('caps EventStream visible entries to the latest 18 lines', () => {
+  it('caps EventStream visible entries to the latest 18 lines for both strings and LogEntry objects', () => {
     const logs = Array.from({ length: 25 }, (_, i) => `evento-${i + 1}`);
-    const { lastFrame } = render(<EventStream logs={logs} />);
+    const { lastFrame, rerender } = render(<EventStream logs={logs} />);
     const out = lastFrame() ?? '';
     expect(out).not.toContain('evento-1\n');
     expect(out).not.toContain('evento-7');
     expect(out).toContain('evento-8');
     expect(out).toContain('evento-25');
+
+    const entries: LogEntry[] = Array.from({ length: 20 }, (_, i) => ({
+      id: i + 100,
+      text: `entry-${i + 1}`,
+    }));
+    rerender(<EventStream logs={entries} />);
+    const out2 = lastFrame() ?? '';
+    expect(out2).not.toContain('entry-2\n');
+    expect(out2).toContain('entry-3');
+    expect(out2).toContain('entry-20');
   });
 
-  it('handles typing, backspace, enter submission, and ignores ctrl/meta/control chars in CommandInput', async () => {
+  it('handles typing, UTF-8, backspace/delete, split CRLF, and ignores ctrl/meta/control chars in CommandInput', async () => {
     const submitted: string[] = [];
     const { stdin, lastFrame } = render(
       <CommandInput placeholder="Digite algo..." onSubmit={(v) => submitted.push(v)} />
@@ -170,24 +194,33 @@ describe('TUI Layout A', () => {
     expect(lastFrame()).toContain('Digite algo...');
     await flushEffects();
 
-    stdin.write('abc');
-    await waitForFrame(lastFrame, (out) => out.includes('> abc'));
+    stdin.write('ação');
+    await waitForFrame(lastFrame, (out) => out.includes('> ação'));
 
     stdin.write('\x01'); // Ctrl+A
     stdin.write('\x1b'); // Esc / meta
     stdin.write('\x1f'); // Unit separator (< 0x20)
     stdin.write('\t'); // Tab
-    stdin.write('\b'); // Backspace
-    await waitForFrame(lastFrame, (out) => out.includes('> ab') && !out.includes('> abc'));
+    stdin.write('\b'); // Backspace removes 'o' -> 'açã'
+    await waitForFrame(lastFrame, (out) => out.includes('> açã') && !out.includes('> ação'));
+
+    stdin.write('\x7f'); // Delete removes 'ã' -> 'aç'
+    await waitForFrame(lastFrame, (out) => out.includes('> aç') && !out.includes('> açã'));
 
     stdin.write('\r');
+    // Split \r\n across chunks must NOT submit a second empty line
+    stdin.write('\n');
     await waitForCondition(() => submitted.length === 1);
-    expect(submitted).toEqual(['ab']);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(submitted).toEqual(['aç']);
 
-    // Also handles single-chunk command + \r submission
+    // Also handles single-chunk command + \r and split \r / \n paste
     stdin.write('/water\r');
-    await waitForCondition(() => submitted.length === 2);
-    expect(submitted).toEqual(['ab', '/water']);
+    stdin.write('\n/pet\r');
+    stdin.write('\n');
+    await waitForCondition(() => submitted.length === 3);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(submitted).toEqual(['aç', '/water', '/pet']);
   });
 
   it('renders responsive App layout modes (sidebar, topdock, compact) and switches on resize', async () => {
@@ -344,5 +377,219 @@ describe('TUI Layout A', () => {
     stdin.write('n\r');
     await waitForFrame(lastFrame, (out) => out.includes('Alerta dispensado.'));
     expect(engine.getSnapshot().pendingExhaustionPrompt).toBeNull();
+  });
+
+  it('defaults missing stdout.columns to 80 (topdock) and preserves typed CommandInput buffer across resizes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tui-resize-preserve-'));
+    tempDirs.push(dir);
+    const engine = new PetEngine({ storageDir: dir });
+    await engine.init();
+
+    // Default ink-testing-library stdout has columns = 100; verify fallback 80 when columns is 0
+    const view = render(<App engine={engine} initialColumns={50} />);
+    await waitForFrame(view.lastFrame, (out) => out.includes('Amplie o terminal'));
+    await flushEffects();
+
+    // Type partial input while in compact mode
+    view.stdin.write('/feed abc');
+    await waitForFrame(view.lastFrame, (out) => out.includes('> /feed abc'));
+
+    // Resize 50 -> 120 (compact -> sidebar) and verify buffer survives
+    Object.defineProperty(view.stdout, 'columns', { value: 120, configurable: true });
+    view.stdout.emit('resize');
+    const sidebarOut = await waitForFrame(
+      view.lastFrame,
+      (out) => out.includes('PETCODE AGENT') && out.includes('> /feed abc')
+    );
+    expect(sidebarOut).toContain('> /feed abc');
+
+    // Submit preserved command and confirm it ran
+    view.stdin.write('\r');
+    await waitForFrame(view.lastFrame, (out) => out.includes('Comendo'));
+
+    // Resize to columns=0 -> falls back to 80 cols (topdock)
+    Object.defineProperty(view.stdout, 'columns', { value: 0, configurable: true });
+    view.stdout.emit('resize');
+    await waitForFrame(view.lastFrame, (out) => !out.includes('PETCODE AGENT') && out.includes('SNOOPY'));
+    view.unmount();
+  });
+
+  it('cancels pending prompt timers on /sleep, confirmed handoff, and /sim workflow', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tui-timer-cancel-'));
+    tempDirs.push(dir);
+    const engine = new PetEngine({ storageDir: dir });
+    await engine.init();
+
+    const { stdin, lastFrame } = render(
+      <App engine={engine} initialColumns={120} promptDoneDelayMs={80} />
+    );
+    await waitForFrame(lastFrame, (out) => out.includes('SNOOPY'));
+    await flushEffects();
+
+    // 1. Prompt followed by /sleep -> timer must NOT wake pet after 80ms
+    stdin.write('Analise 1\r');
+    await waitForFrame(lastFrame, (out) => out.includes('> Analise 1'));
+    stdin.write('/sleep\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Dormindo (zZ)'));
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    expect(engine.getSnapshot().state).toBe('sleeping');
+
+    // 2. Wake, trigger prompt + exhaustion + empty Enter confirmation -> timer must NOT wake sleep
+    stdin.write('/wake\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Acordando'));
+    stdin.write('Analise 2\r');
+    await waitForFrame(lastFrame, (out) => out.includes('> Analise 2'));
+    stdin.write('/sim tokens 85\r');
+    await waitForFrame(lastFrame, (out) => out.includes('[S/n]'));
+    stdin.write('\r'); // Empty Enter confirms [S/n]
+    await waitForFrame(lastFrame, (out) => out.includes('Dormindo (zZ)'));
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    expect(engine.getSnapshot().state).toBe('sleeping');
+
+    // 3. Prompt followed by /sim workflow -> timer must NOT fire task_done, and /status runs immediately
+    stdin.write('Analise 3\r');
+    await waitForFrame(lastFrame, (out) => out.includes('> Analise 3'));
+    stdin.write('/sim workflow\r');
+    await waitForFrame(lastFrame, (out) => out.includes('[sim] Iniciando fluxo completo simulado...'));
+    stdin.write('/status\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Snoopy: Pensando... | Energia'));
+    await new Promise((resolve) => setTimeout(resolve, 140));
+    expect(engine.getSnapshot().state).toBe('thinking');
+
+    // 4. Subsequent /sim write aborts in-flight workflow immediately and transitions to writing
+    stdin.write('/sim write src/keep.ts\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Escrevendo'));
+    expect(engine.getSnapshot().state).toBe('writing');
+  });
+
+  it('serializes multi-line rapid commands strictly in order without duplicate handoffs', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tui-serialize-'));
+    tempDirs.push(dir);
+    const engine = new PetEngine({ storageDir: dir });
+    await engine.init();
+
+    const { stdin, lastFrame } = render(<App engine={engine} initialColumns={120} />);
+    await waitForFrame(lastFrame, (out) => out.includes('SNOOPY'));
+    await flushEffects();
+
+    // /switch-pet coelho followed immediately in same chunk by /status must report Coelho
+    stdin.write('/switch-pet coelho\n/status\n');
+    await waitForFrame(lastFrame, (out) => out.includes('Coelho: Parado | Energia'));
+
+    // /sim tokens 85 followed by S then S: only first S writes a handoff; second S is treated as prompt
+    stdin.write('/sim tokens 85\nS\nS\n');
+    await waitForFrame(lastFrame, (out) => out.includes('> S'));
+
+    const handoffDir = join(dir, 'handoffs');
+    const files = readdirSync(handoffDir);
+    expect(files).toHaveLength(1);
+    expect(files[0]).toContain('-coelho-handoff.md');
+
+    // Also verify a batched chunk ending in /quit does not skip preceding non-workflow /sim commands
+    const dir2 = mkdtempSync(join(tmpdir(), 'petcode-tui-batch-quit-'));
+    tempDirs.push(dir2);
+    const engine2 = new PetEngine({ storageDir: dir2 });
+    await engine2.init();
+    let quitCalled = 0;
+    const batchView = render(
+      <App engine={engine2} initialColumns={120} onQuit={() => (quitCalled += 1)} />
+    );
+    await waitForFrame(batchView.lastFrame, (out) => out.includes('SNOOPY'));
+    await flushEffects();
+
+    batchView.stdin.write('/switch-pet coelho\n/sim tokens 85\nS\n/quit\n');
+    await waitForCondition(() => quitCalled === 1);
+    const batchHandoffs = readdirSync(join(dir2, 'handoffs'));
+    expect(batchHandoffs).toHaveLength(1);
+    expect(batchHandoffs[0]).toContain('-coelho-handoff.md');
+  });
+
+  it('advances 250ms ticks, surfaces runtime warnings via subscribeWarnings, and exports main cleanly', async () => {
+    expect(typeof main).toBe('function');
+
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tui-tick-warn-'));
+    tempDirs.push(dir);
+    let tickCount = 0;
+    let warnListener: ((msg: string) => void) | undefined;
+    const engine = new PetEngine({ storageDir: dir });
+    await engine.init();
+
+    const origTick = engine.tick.bind(engine);
+    engine.tick = () => {
+      tickCount += 1;
+      return origTick();
+    };
+
+    const { lastFrame } = render(
+      <App
+        engine={engine}
+        initialColumns={120}
+        subscribeWarnings={(listener) => {
+          warnListener = listener;
+          return () => {
+            warnListener = undefined;
+          };
+        }}
+      />
+    );
+
+    await waitForCondition(() => tickCount >= 2);
+    expect(tickCount).toBeGreaterThanOrEqual(2);
+
+    warnListener?.('Falha simulada de disco');
+    await waitForFrame(lastFrame, (out) => out.includes('[aviso] Falha simulada de disco'));
+  });
+
+  it('handles non-TTY PassThrough stdin chunks, split CRLF, EOF leftover, onInputEnd, and stdin.pause() cleanup', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tui-nontty-'));
+    tempDirs.push(dir);
+    const engine = new PetEngine({ storageDir: dir });
+    await engine.init();
+
+    const stdin = new PassThrough() as unknown as NodeJS.ReadStream & PassThrough;
+    stdin.isTTY = false;
+    let pauseCalls = 0;
+    const origPause = stdin.pause.bind(stdin);
+    stdin.pause = () => {
+      pauseCalls += 1;
+      return origPause();
+    };
+
+    const stdout = new PassThrough() as unknown as NodeJS.WriteStream & PassThrough;
+    stdout.columns = 120;
+    let output = '';
+    stdout.on('data', (chunk: Buffer | string) => {
+      output += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    });
+    const stderr = new PassThrough() as unknown as NodeJS.WriteStream & PassThrough;
+
+    let quitCount = 0;
+    const instance = inkRender(
+      <App engine={engine} initialColumns={120} onQuit={() => (quitCount += 1)} />,
+      { stdin, stdout, stderr, debug: true, exitOnCtrlC: false, patchConsole: false }
+    );
+
+    await waitForCondition(() => output.includes('SNOOPY'));
+    await flushEffects();
+
+    // Send /sim tokens 85 with trailing \r, then \n in next chunk (split CRLF),
+    // then 'n' with NO trailing newline before stdin.end()
+    stdin.write('/sim tokens 85\r');
+    await waitForCondition(() => output.includes('[S/n]'));
+
+    stdin.write('\n');
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    // Split \n must NOT have confirmed the handoff!
+    expect(engine.getSnapshot().pendingExhaustionPrompt).not.toBeNull();
+
+    // Leftover 'n' flushed by end() declines exhaustion prompt and triggers clean exit
+    stdin.end('n');
+    await instance.waitUntilExit();
+    await flushEffects();
+    expect(quitCount).toBe(1);
+    expect(engine.getSnapshot().pendingExhaustionPrompt).toBeNull();
+    expect(output).toContain('Alerta dispensado.');
+    expect(pauseCalls).toBeGreaterThanOrEqual(1);
+    instance.cleanup();
   });
 });

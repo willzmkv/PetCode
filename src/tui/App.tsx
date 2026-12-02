@@ -1,11 +1,11 @@
 import { Box, Text, useApp, useStdout } from 'ink';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { PetSnapshot } from '../contracts/events';
-import type { PetEngine } from '../pet-engine/pet-engine';
+import type { CareActionResult, PetEngine } from '../pet-engine/pet-engine';
 import { runSimCommand } from '../simulator/agent-simulator';
 import { parseCommandInput } from './command-parser';
 import { CommandInput } from './components/CommandInput';
-import { EventStream } from './components/EventStream';
+import { EventStream, type LogEntry } from './components/EventStream';
 import { ExhaustionBanner } from './components/ExhaustionBanner';
 import { PetSidebar } from './components/PetSidebar';
 import { TopDock } from './components/TopDock';
@@ -14,13 +14,16 @@ import { clampPercent, getLayoutMode } from './layout';
 const WELCOME_LOG =
   'PetCode iniciado (Subprojeto 1 — Simulador local). Digite /help para comandos.';
 
-const PROMPT_DONE_DELAY_MS = 1500;
+const DEFAULT_PROMPT_DONE_DELAY_MS = 1500;
 const TICK_INTERVAL_MS = 250;
+const FALLBACK_COLUMNS = 80;
 
 export interface AppProps {
   engine: PetEngine;
   initialColumns?: number;
   initialLogs?: string[];
+  promptDoneDelayMs?: number;
+  subscribeWarnings?: (listener: (message: string) => void) => () => void;
   onQuit?: () => void;
 }
 
@@ -29,22 +32,35 @@ function formatError(err: unknown): string {
 }
 
 /** Root Ink TUI application implementing responsive Layout A and engine lifecycle wiring. */
-export const App: React.FC<AppProps> = ({ engine, initialColumns, initialLogs, onQuit }) => {
+export const App: React.FC<AppProps> = ({
+  engine,
+  initialColumns,
+  initialLogs,
+  promptDoneDelayMs = DEFAULT_PROMPT_DONE_DELAY_MS,
+  subscribeWarnings,
+  onQuit,
+}) => {
   const { exit } = useApp();
   const { stdout } = useStdout();
-  const [cols, setCols] = useState<number>(() => initialColumns ?? (stdout?.columns || 120));
+  const [cols, setCols] = useState<number>(
+    () => initialColumns ?? (stdout?.columns || FALLBACK_COLUMNS)
+  );
   const [snapshot, setSnapshot] = useState<PetSnapshot>(() => engine.getSnapshot());
-  const [logs, setLogs] = useState<string[]>(() => [WELCOME_LOG, ...(initialLogs ?? [])]);
+  const nextLogIdRef = useRef((initialLogs?.length ?? 0) + 2);
+  const [logs, setLogs] = useState<LogEntry[]>(() =>
+    [WELCOME_LOG, ...(initialLogs ?? [])].map((text, idx) => ({ id: idx + 1, text }))
+  );
 
   const isMountedRef = useRef(true);
   const isQuittingRef = useRef(false);
   const simAbortRef = useRef<AbortController | null>(null);
   const promptTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
-  const pendingCareRef = useRef<Set<Promise<unknown>>>(new Set());
+  const submitQueueRef = useRef<Promise<void>>(Promise.resolve());
 
-  const appendLog = useCallback((msg: string) => {
+  const appendLog = useCallback((text: string) => {
     if (!isMountedRef.current) return;
-    setLogs((prev) => [...prev.slice(-100), msg]);
+    const entry: LogEntry = { id: nextLogIdRef.current++, text };
+    setLogs((prev) => [...prev.slice(-100), entry]);
   }, []);
 
   const clearPromptTimers = useCallback(() => {
@@ -61,6 +77,16 @@ export const App: React.FC<AppProps> = ({ engine, initialColumns, initialLogs, o
     }
   }, []);
 
+  const logCareResult = useCallback(
+    (res: CareActionResult, fallbackMessage: string) => {
+      if (!subscribeWarnings && res.warning) {
+        appendLog(`[aviso] ${res.warning}`);
+      }
+      appendLog(res.message ?? fallbackMessage);
+    },
+    [appendLog, subscribeWarnings]
+  );
+
   useEffect(() => {
     if (initialColumns !== undefined) {
       setCols(initialColumns);
@@ -69,13 +95,18 @@ export const App: React.FC<AppProps> = ({ engine, initialColumns, initialLogs, o
 
   useEffect(() => {
     isMountedRef.current = true;
-    const onResize = () => setCols(stdout?.columns || 120);
+    const onResize = () => setCols(stdout?.columns || FALLBACK_COLUMNS);
     stdout?.on('resize', onResize);
 
-    const unsub = engine.subscribe((next) => {
+    const unsubEngine = engine.subscribe((next) => {
       if (isMountedRef.current) {
         setSnapshot(next);
       }
+    });
+    setSnapshot(engine.getSnapshot());
+
+    const unsubWarnings = subscribeWarnings?.((message) => {
+      appendLog(`[aviso] ${message}`);
     });
 
     const timer = setInterval(() => {
@@ -86,18 +117,12 @@ export const App: React.FC<AppProps> = ({ engine, initialColumns, initialLogs, o
       isMountedRef.current = false;
       stdout?.off('resize', onResize);
       clearInterval(timer);
-      unsub();
+      unsubEngine();
+      unsubWarnings?.();
       abortActiveSim();
       clearPromptTimers();
     };
-  }, [abortActiveSim, clearPromptTimers, engine, stdout]);
-
-  const trackCareAction = useCallback(<T,>(promise: Promise<T>): Promise<T> => {
-    pendingCareRef.current.add(promise);
-    return promise.finally(() => {
-      pendingCareRef.current.delete(promise);
-    });
-  }, []);
+  }, [abortActiveSim, appendLog, clearPromptTimers, engine, stdout, subscribeWarnings]);
 
   const quitApp = useCallback(async () => {
     if (isQuittingRef.current) return;
@@ -105,47 +130,50 @@ export const App: React.FC<AppProps> = ({ engine, initialColumns, initialLogs, o
     abortActiveSim();
     clearPromptTimers();
 
-    if (pendingCareRef.current.size > 0) {
-      await Promise.allSettled([...pendingCareRef.current]);
-    }
+    await submitQueueRef.current.catch(() => undefined);
 
     try {
       await engine.flush();
-    } catch (err) {
-      appendLog(`[aviso] ${formatError(err)}`);
+    } finally {
+      onQuit?.();
+      if (isMountedRef.current) {
+        exit();
+      }
     }
+  }, [abortActiveSim, clearPromptTimers, engine, exit, onQuit]);
 
-    onQuit?.();
-    exit();
-  }, [abortActiveSim, appendLog, clearPromptTimers, engine, exit, onQuit]);
-
-  const handleSubmit = useCallback(
+  const processCommand = useCallback(
     async (raw: string) => {
-      if (isQuittingRef.current || !isMountedRef.current) return;
+      if (!isMountedRef.current) return;
 
       const currentSnap = engine.getSnapshot();
       if (currentSnap.pendingExhaustionPrompt) {
         const ans = raw.trim().toLowerCase();
         if (ans === '' || ans === 's' || ans === 'sim' || ans === 'y') {
+          clearPromptTimers();
           try {
-            const res = await trackCareAction(
-              engine.dispatchCareAction({ type: 'confirm_handoff', accepted: true })
-            );
-            if (res.warning) appendLog(`[aviso] ${res.warning}`);
-            appendLog(res.message ?? 'Relatório .md gerado!');
+            const res = await engine.dispatchCareAction({
+              type: 'confirm_handoff',
+              accepted: true,
+            });
+            if (!isMountedRef.current) return;
+            logCareResult(res, 'Relatório .md gerado!');
           } catch (err) {
+            if (!isMountedRef.current) return;
             appendLog(`[erro] ${formatError(err)}`);
           }
           return;
         }
         if (ans === 'n' || ans === 'nao' || ans === 'não') {
           try {
-            const res = await trackCareAction(
-              engine.dispatchCareAction({ type: 'confirm_handoff', accepted: false })
-            );
-            if (res.warning) appendLog(`[aviso] ${res.warning}`);
-            appendLog(res.message ?? 'Alerta de exaustão dispensado.');
+            const res = await engine.dispatchCareAction({
+              type: 'confirm_handoff',
+              accepted: false,
+            });
+            if (!isMountedRef.current) return;
+            logCareResult(res, 'Alerta de exaustão dispensado.');
           } catch (err) {
+            if (!isMountedRef.current) return;
             appendLog(`[erro] ${formatError(err)}`);
           }
           return;
@@ -157,109 +185,150 @@ export const App: React.FC<AppProps> = ({ engine, initialColumns, initialLogs, o
       }
 
       const parsed = parseCommandInput(raw);
-      if (parsed.kind === 'error') {
-        appendLog(`[erro] ${parsed.message}`);
-        return;
-      }
+      switch (parsed.kind) {
+        case 'error':
+          appendLog(`[erro] ${parsed.message}`);
+          return;
 
-      if (parsed.kind === 'meta') {
-        if (parsed.command === 'quit') {
-          await quitApp();
+        case 'meta':
+          if (parsed.command === 'quit') {
+            await quitApp();
+            return;
+          }
+          if (parsed.command === 'help') {
+            appendLog('Cuidado: /feed [ctx|@arq] /water /bath /play /pet /sleep /wake /heal');
+            appendLog(
+              'Config: /switch-pet <snoopy|coelho|cachorro|gato|galinha> | /config workHours=8 workMinutes=480 tokenBudget=200000 exhaustionPct=85 autonomySeconds=10'
+            );
+            appendLog(
+              'Sistema: /status /help /quit /exit | Simulador: /sim <thinking|idea|read|write|exec|error|done|tokens 85|energy 0|workflow>'
+            );
+            return;
+          }
+          if (parsed.command === 'status') {
+            const freshSnap = engine.getSnapshot();
+            appendLog(
+              `${freshSnap.petName}: ${freshSnap.stateLabel} | Energia ${clampPercent(freshSnap.needs.energy)}% | Tokens ${clampPercent(freshSnap.tokens.percentUsed)}%`
+            );
+            return;
+          }
           return;
-        }
-        if (parsed.command === 'help') {
-          appendLog('Cuidado: /feed [ctx|@arq] /water /bath /play /pet /sleep /wake /heal');
-          appendLog(
-            'Config: /switch-pet <snoopy|coelho|cachorro|gato|galinha> | /config workHours=8'
-          );
-          appendLog(
-            'Simulador: /sim <thinking|idea|read|write|exec|error|done|tokens 85|energy 0|workflow>'
-          );
-          return;
-        }
-        if (parsed.command === 'status') {
-          const freshSnap = engine.getSnapshot();
-          appendLog(
-            `${freshSnap.petName}: ${freshSnap.stateLabel} | Energia ${Math.round(freshSnap.needs.energy)}% | Tokens ${freshSnap.tokens.percentUsed}%`
-          );
-          return;
-        }
-      }
 
-      if (parsed.kind === 'care') {
-        if (parsed.action.type === 'sleep') {
+        case 'care':
+          if (parsed.action.type !== 'switch_pet' && parsed.action.type !== 'update_config') {
+            clearPromptTimers();
+          }
+          try {
+            const res = await engine.dispatchCareAction(parsed.action);
+            if (!isMountedRef.current) return;
+            logCareResult(res, `Ação aplicada: ${parsed.action.type}`);
+          } catch (err) {
+            if (!isMountedRef.current) return;
+            appendLog(`[erro] ${formatError(err)}`);
+          }
+          return;
+
+        case 'prompt': {
           clearPromptTimers();
+          engine.dispatchAgentEvent({
+            type: 'prompt_submitted',
+            charCount: parsed.charCount,
+            attachedFiles: parsed.attachedFiles,
+          });
+          appendLog(`> ${parsed.text}`);
+          engine.dispatchAgentEvent({ type: 'thinking_start', detail: parsed.text });
+          if (!isQuittingRef.current) {
+            const timerId = setTimeout(() => {
+              promptTimersRef.current.delete(timerId);
+              if (!isMountedRef.current || isQuittingRef.current) return;
+              engine.dispatchAgentEvent({ type: 'task_done', success: true });
+            }, promptDoneDelayMs);
+            promptTimersRef.current.add(timerId);
+          }
+          return;
         }
-        try {
-          const res = await trackCareAction(engine.dispatchCareAction(parsed.action));
-          if (res.warning) appendLog(`[aviso] ${res.warning}`);
-          appendLog(res.message ?? `Ação aplicada: ${parsed.action.type}`);
-        } catch (err) {
-          appendLog(`[erro] ${formatError(err)}`);
-        }
-        return;
-      }
 
-      if (parsed.kind === 'prompt') {
-        clearPromptTimers();
-        engine.dispatchAgentEvent({
-          type: 'prompt_submitted',
-          charCount: parsed.charCount,
-          attachedFiles: parsed.attachedFiles,
-        });
-        appendLog(`> ${parsed.text}`);
-        engine.dispatchAgentEvent({ type: 'thinking_start', detail: parsed.text });
-        const timerId = setTimeout(() => {
-          promptTimersRef.current.delete(timerId);
-          if (!isMountedRef.current || isQuittingRef.current) return;
-          engine.dispatchAgentEvent({ type: 'task_done', success: true });
-        }, PROMPT_DONE_DELAY_MS);
-        promptTimersRef.current.add(timerId);
-        return;
-      }
+        case 'sim': {
+          if (isQuittingRef.current && parsed.subcommand === 'workflow') return;
+          abortActiveSim();
+          clearPromptTimers();
+          const controller = new AbortController();
+          simAbortRef.current = controller;
+          const latestSnap = engine.getSnapshot();
 
-      if (parsed.kind === 'sim') {
-        abortActiveSim();
-        const controller = new AbortController();
-        simAbortRef.current = controller;
-        const latestSnap = engine.getSnapshot();
-
-        try {
-          await runSimCommand(parsed.subcommand, parsed.args, {
+          const simPromise = runSimCommand(parsed.subcommand, parsed.args, {
             emitEvent: (ev) => {
               if (!controller.signal.aborted && isMountedRef.current) {
                 engine.dispatchAgentEvent(ev);
               }
             },
             log: (msg) => {
-              if (!controller.signal.aborted) {
+              if (!controller.signal.aborted && isMountedRef.current) {
                 appendLog(msg);
               }
             },
             tokenBudget: latestSnap.tokens.budget,
             setEnergyPct: (pct) => {
-              if (controller.signal.aborted || !isMountedRef.current) return;
+              if (controller.signal.aborted || !isMountedRef.current) {
+                return;
+              }
               engine.setSimulatedEnergyPct(pct);
-              const updatedSnap = engine.getSnapshot();
-              const remainingMins = Math.round(
-                (pct / 100) * updatedSnap.workTimer.workDurationMinutes
-              );
-              appendLog(`Energia simulada em ${pct}% (${remainingMins} min).`);
             },
             signal: controller.signal,
-          });
-        } catch (err) {
-          if (!controller.signal.aborted) {
-            appendLog(`[erro] ${formatError(err)}`);
+          })
+            .catch((err) => {
+              if (!controller.signal.aborted && isMountedRef.current) {
+                appendLog(`[erro] ${formatError(err)}`);
+              }
+            })
+            .finally(() => {
+              if (simAbortRef.current === controller) {
+                simAbortRef.current = null;
+              }
+            });
+
+          // Only non-workflow /sim commands block the queue; workflow runs abortably in background.
+          if (parsed.subcommand !== 'workflow') {
+            await simPromise;
           }
-        } finally {
-          if (simAbortRef.current === controller) {
-            simAbortRef.current = null;
-          }
+          return;
+        }
+
+        default: {
+          const _exhaustive: never = parsed;
+          void _exhaustive;
         }
       }
     },
-    [abortActiveSim, appendLog, clearPromptTimers, engine, quitApp, trackCareAction]
+    [
+      abortActiveSim,
+      appendLog,
+      clearPromptTimers,
+      engine,
+      logCareResult,
+      promptDoneDelayMs,
+      quitApp,
+    ]
+  );
+
+  const handleSubmit = useCallback(
+    (raw: string) => {
+      if (isQuittingRef.current || !isMountedRef.current) return;
+
+      const quickParsed = parseCommandInput(raw);
+      if (quickParsed.kind === 'meta' && quickParsed.command === 'quit') {
+        void quitApp();
+        return;
+      }
+
+      if (quickParsed.kind === 'sim') {
+        abortActiveSim();
+      }
+
+      const run = () => processCommand(raw);
+      submitQueueRef.current = submitQueueRef.current.then(run, run);
+    },
+    [abortActiveSim, processCommand, quitApp]
   );
 
   const handleInputEnd = useCallback(() => {
@@ -267,44 +336,30 @@ export const App: React.FC<AppProps> = ({ engine, initialColumns, initialLogs, o
   }, [quitApp]);
 
   const mode = getLayoutMode(cols);
-
-  if (mode === 'compact') {
-    return (
-      <Box flexDirection="column" padding={1}>
-        <Text bold>
-          {snapshot.petName.toUpperCase()} [{snapshot.stateLabel}] E:
-          {clampPercent(snapshot.needs.energy)}% T:{clampPercent(snapshot.tokens.percentUsed)}%
-        </Text>
-        <Text dimColor>Amplie o terminal (&ge;60 cols) para exibir o visor LCD.</Text>
-        {snapshot.pendingExhaustionPrompt && (
-          <ExhaustionBanner message={snapshot.pendingExhaustionPrompt.message} />
-        )}
-        <CommandInput onSubmit={handleSubmit} onInputEnd={handleInputEnd} />
-      </Box>
-    );
-  }
-
-  if (mode === 'topdock') {
-    return (
-      <Box flexDirection="column">
-        <TopDock snapshot={snapshot} />
-        <EventStream logs={logs} />
-        {snapshot.pendingExhaustionPrompt && (
-          <ExhaustionBanner message={snapshot.pendingExhaustionPrompt.message} />
-        )}
-        <CommandInput onSubmit={handleSubmit} onInputEnd={handleInputEnd} />
-      </Box>
-    );
-  }
+  const isCompact = mode === 'compact';
+  const isSidebar = mode === 'sidebar';
+  const isTopdock = mode === 'topdock';
 
   return (
-    <Box flexDirection="row">
-      <PetSidebar snapshot={snapshot} />
-      <Box flexDirection="column" flexGrow={1} marginLeft={1}>
-        <Box borderStyle="single" paddingX={1}>
-          <Text bold>PETCODE AGENT (SUBPROJETO 1 — SANDBOX)</Text>
+    <Box flexDirection={isSidebar ? 'row' : 'column'} padding={isCompact ? 1 : 0}>
+      {isSidebar && <PetSidebar snapshot={snapshot} />}
+      {isTopdock && <TopDock snapshot={snapshot} />}
+      {isCompact && (
+        <Box flexDirection="column">
+          <Text bold>
+            {snapshot.petName.toUpperCase()} [{snapshot.stateLabel}] E:
+            {clampPercent(snapshot.needs.energy)}% T:{clampPercent(snapshot.tokens.percentUsed)}%
+          </Text>
+          <Text dimColor>Amplie o terminal (&ge;60 cols) para exibir o visor LCD.</Text>
         </Box>
-        <EventStream logs={logs} />
+      )}
+      <Box flexDirection="column" flexGrow={isSidebar ? 1 : 0} marginLeft={isSidebar ? 1 : 0}>
+        {isSidebar && (
+          <Box borderStyle="single" paddingX={1}>
+            <Text bold>PETCODE AGENT (SUBPROJETO 1 — SANDBOX)</Text>
+          </Box>
+        )}
+        {!isCompact && <EventStream logs={logs} />}
         {snapshot.pendingExhaustionPrompt && (
           <ExhaustionBanner message={snapshot.pendingExhaustionPrompt.message} />
         )}
