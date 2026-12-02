@@ -150,6 +150,7 @@ export const App: React.FC<AppProps> = ({
       if (currentSnap.pendingExhaustionPrompt) {
         const ans = raw.trim().toLowerCase();
         if (ans === '' || ans === 's' || ans === 'sim' || ans === 'y') {
+          abortActiveSim();
           clearPromptTimers();
           try {
             const res = await engine.dispatchCareAction({
@@ -215,6 +216,9 @@ export const App: React.FC<AppProps> = ({
           return;
 
         case 'care':
+          if (parsed.action.type === 'sleep' || parsed.action.type === 'wake') {
+            abortActiveSim();
+          }
           if (parsed.action.type !== 'switch_pet' && parsed.action.type !== 'update_config') {
             clearPromptTimers();
           }
@@ -229,6 +233,7 @@ export const App: React.FC<AppProps> = ({
           return;
 
         case 'prompt': {
+          abortActiveSim();
           clearPromptTimers();
           engine.dispatchAgentEvent({
             type: 'prompt_submitted',

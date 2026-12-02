@@ -90,6 +90,14 @@ describe('command-parser', () => {
       kind: 'care',
       action: { type: 'feed', charCount: 9, attachedFiles: 1, label: '@src/a.ts' },
     });
+    expect(parseCommandInput('/feed src/index.ts')).toEqual({
+      kind: 'care',
+      action: { type: 'feed', charCount: 12, attachedFiles: 1, label: 'src/index.ts' },
+    });
+    expect(parseCommandInput('/feed ola')).toEqual({
+      kind: 'care',
+      action: { type: 'feed', charCount: 3, attachedFiles: 0, label: 'ola' },
+    });
   });
 
   it('parses all meta commands (/help, /quit, /exit, /status)', () => {

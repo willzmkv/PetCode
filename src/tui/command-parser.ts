@@ -181,6 +181,10 @@ function countAttachedFiles(text: string): number {
   return (text.match(/(?:^|\s)@\S+/g) ?? []).length;
 }
 
+function isBareFilePath(text: string): boolean {
+  return !/\s/.test(text) && (/[\\/]/.test(text) || /\.[a-zA-Z0-9]{1,8}$/.test(text));
+}
+
 function parseConfigTokens(tokens: string[]): ParsedCommand {
   if (tokens.length === 0) {
     return { kind: 'error', message: CONFIG_USAGE };
@@ -278,16 +282,20 @@ export function parseCommandInput(raw: string): ParsedCommand {
   }
 
   switch (head) {
-    case '/feed':
+    case '/feed': {
+      const explicitAtFiles = countAttachedFiles(rawBody);
+      const attachedFiles =
+        explicitAtFiles > 0 ? explicitAtFiles : isBareFilePath(rawBody) ? 1 : 0;
       return {
         kind: 'care',
         action: {
           type: 'feed',
           charCount: rawBody.length,
-          attachedFiles: countAttachedFiles(rawBody),
+          attachedFiles,
           label: rawBody,
         },
       };
+    }
     case '/switch-pet': {
       const tokenized = tokenizeArgs(rawBody);
       if (!tokenized.ok) {

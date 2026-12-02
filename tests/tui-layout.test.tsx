@@ -592,4 +592,51 @@ describe('TUI Layout A', () => {
     expect(pauseCalls).toBeGreaterThanOrEqual(1);
     instance.cleanup();
   });
+
+  it('aborts in-flight /sim workflow when user runs /sleep, confirms handoff, or submits a prompt', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-tui-abort-sim-'));
+    tempDirs.push(dir);
+    const engine = new PetEngine({ storageDir: dir });
+    await engine.init();
+
+    const { stdin, lastFrame } = render(
+      <App engine={engine} initialColumns={120} promptDoneDelayMs={150} />
+    );
+    await flushEffects();
+
+    // 1. /sleep aborts an active /sim workflow so its delayed tool_read (1200ms) never wakes the pet
+    stdin.write('/sim workflow\r');
+    await waitForFrame(lastFrame, (out) => out.includes('[sim] Iniciando fluxo completo'));
+    stdin.write('/sleep\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Dormindo (zZ)'));
+
+    await new Promise((resolve) => setTimeout(resolve, 1350));
+    expect(engine.getSnapshot().state).toBe('sleeping');
+    expect(lastFrame() ?? '').not.toContain('[sim] Lendo');
+
+    // 2. Confirmed exhaustion handoff aborts an active /sim workflow
+    await engine.dispatchCareAction({ type: 'wake' });
+    stdin.write('/sim workflow\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Pensando...'));
+    stdin.write('/sim tokens 85\r');
+    await waitForFrame(lastFrame, (out) => out.includes('[S/n]'));
+    stdin.write('S\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Dormindo (zZ)'));
+
+    await new Promise((resolve) => setTimeout(resolve, 1350));
+    expect(engine.getSnapshot().state).toBe('sleeping');
+
+    // 3. Plain prompt aborts an active /sim workflow so stale workflow steps don't overwrite the prompt
+    await engine.dispatchCareAction({ type: 'wake' });
+    stdin.write('/sim workflow\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Pensando...'));
+    stdin.write('Focar neste prompt\r');
+    await waitForFrame(lastFrame, (out) => out.includes('> Focar neste prompt'));
+    // Wait past promptDoneDelayMs (150ms) and first workflow step (1200ms)
+    await new Promise((resolve) => setTimeout(resolve, 1350));
+    expect(lastFrame() ?? '').not.toContain('[sim] Lendo src/contracts/pet.ts');
+
+    stdin.write('/quit\r');
+    await flushEffects();
+  });
 });

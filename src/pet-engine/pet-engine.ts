@@ -35,6 +35,7 @@ const STATE_LABELS: Record<PetStateName, string> = {
 
 const MAX_TOUCHED_FILES = 200;
 const MAX_RECENT_EVENTS = 40;
+const AUTOSAVE_INTERVAL_MS = 30_000;
 
 interface EngineState {
   config: PetCodeConfig;
@@ -81,11 +82,13 @@ export class PetEngine {
 
   private engine: EngineState | null = null;
   private careQueue: Promise<unknown> = Promise.resolve();
+  private persistQueue: Promise<void> = Promise.resolve();
   private activeAsset: PetAsset = EMERGENCY_PET;
   private currentFrameIndex = 0;
   private stateFrameTicks = 0;
   private lastAnimatedState: PetStateName | null = null;
   private lastTickMs = 0;
+  private lastPersistMs = 0;
 
   constructor(options: PetEngineOptions = {}) {
     this.petsDir = options.petsDir ?? join(process.cwd(), 'assets', 'pets');
@@ -210,17 +213,34 @@ export class PetEngine {
     }
   }
 
-  private async tryFlush(eng: EngineState): Promise<string | undefined> {
-    const warnings: Array<string | undefined> = [];
-    warnings.push(await this.tryPersistConfig(eng.config));
+  private async tryPersistState(needs: NeedsManager): Promise<string | undefined> {
     try {
-      await this.storage.saveState(eng.needs.serialize());
+      await this.storage.saveState(needs.serialize());
+      return undefined;
     } catch (err) {
       const warning = `Falha ao salvar state.json: ${formatErrorDetail(err)}`;
       this.warn(warning);
-      warnings.push(warning);
+      return warning;
     }
-    return combineWarnings(...warnings);
+  }
+
+  private async tryFlush(eng: EngineState): Promise<string | undefined> {
+    const configWarning = await this.tryPersistConfig(eng.config);
+    const stateWarning = await this.tryPersistState(eng.needs);
+    const t = this.now();
+    if (Number.isFinite(t)) {
+      this.lastPersistMs = t;
+    }
+    return combineWarnings(configWarning, stateWarning);
+  }
+
+  private enqueuePersist(task: () => Promise<string | undefined>): Promise<string | undefined> {
+    const next = this.persistQueue.then(task, task);
+    this.persistQueue = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
   }
 
   /** Load persisted config/state and sprite assets; must be awaited before dispatching or ticking. */
@@ -237,6 +257,7 @@ export class PetEngine {
     this.lastAnimatedState = null;
     this.activeAsset = EMERGENCY_PET;
     this.lastTickMs = lastTickMs;
+    this.lastPersistMs = Number.isFinite(lastTickMs) ? lastTickMs : 0;
 
     const eng: EngineState = { config: loadedConfig, needs, stateMachine };
     await this.switchPetAsset(eng, loadedConfig.activePet);
@@ -258,12 +279,13 @@ export class PetEngine {
     const t = this.now();
     eng.needs.applyAgentEvent(event);
 
-    if (
+    const tokenBudgetOverridden =
       event.type === 'token_usage' &&
       event.tokenBudget !== undefined &&
       Number.isFinite(event.tokenBudget) &&
-      event.tokenBudget >= 1000
-    ) {
+      event.tokenBudget >= 1000;
+
+    if (tokenBudgetOverridden) {
       eng.config = { ...eng.config, tokenBudget: eng.needs.getTokens().budget };
     }
 
@@ -272,6 +294,19 @@ export class PetEngine {
       this.recordTouchedFile(event.target);
     }
     this.recordRecentEvent(event);
+
+    if (tokenBudgetOverridden) {
+      void this.enqueuePersist(() => this.tryFlush(eng));
+    } else if (
+      event.type === 'prompt_submitted' ||
+      event.type === 'tool_result' ||
+      event.type === 'task_done' ||
+      event.type === 'critical_error' ||
+      event.type === 'token_usage'
+    ) {
+      if (Number.isFinite(t)) this.lastPersistMs = t;
+      void this.enqueuePersist(() => this.tryPersistState(eng.needs));
+    }
 
     this.syncImmediateAnimationState(eng, t);
     this.emit();
@@ -361,7 +396,7 @@ export class PetEngine {
 
           eng.stateMachine.handleCareAction(action, t);
           this.syncImmediateAnimationState(eng, t);
-          const storageWarning = await this.tryFlush(eng);
+          const storageWarning = await this.enqueuePersist(() => this.tryFlush(eng));
           this.emit();
           return {
             handoffPath,
@@ -372,15 +407,22 @@ export class PetEngine {
 
         eng.needs.dismissExhaustion(pending.reason);
         eng.stateMachine.handleCareAction(action, t);
+        if (Number.isFinite(t)) this.lastPersistMs = t;
+        const storageWarning = await this.enqueuePersist(() => this.tryPersistState(eng.needs));
         this.emit();
-        return { message: 'Alerta dispensado.' };
+        return {
+          message: 'Alerta dispensado.',
+          ...(storageWarning ? { warning: storageWarning } : {}),
+        };
       }
 
       eng.needs.applyCareAction(action);
       eng.stateMachine.handleCareAction(action, t);
       this.syncImmediateAnimationState(eng, t);
+      if (Number.isFinite(t)) this.lastPersistMs = t;
+      const storageWarning = await this.enqueuePersist(() => this.tryPersistState(eng.needs));
       this.emit();
-      return {};
+      return storageWarning ? { warning: storageWarning } : {};
     });
   }
 
@@ -422,6 +464,10 @@ export class PetEngine {
       finalOut.tickCount,
       finalOut.subMode
     );
+    if (Number.isFinite(t) && t - this.lastPersistMs >= AUTOSAVE_INTERVAL_MS) {
+      this.lastPersistMs = t;
+      void this.enqueuePersist(() => this.tryFlush(eng));
+    }
     this.notifyListeners(snap);
     return snap;
   }
@@ -476,6 +522,6 @@ export class PetEngine {
   /** Persist current config and vital state atomically, emitting non-fatal warnings on I/O errors. */
   async flush(): Promise<void> {
     const eng = this.requireEngine();
-    await this.tryFlush(eng);
+    await this.enqueuePersist(() => this.tryFlush(eng));
   }
 }

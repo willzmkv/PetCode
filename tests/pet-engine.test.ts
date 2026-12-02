@@ -507,4 +507,37 @@ describe('PetEngine', () => {
     expect(tokenLines).toHaveLength(1);
     expect(md).toContain('180009');
   });
+
+  it('persists state.json on relevant care/alert/budget changes and every 30s of tick progression', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-autosave-'));
+    tempDirs.push(dir);
+    let now = 10_000;
+    const engine1 = new PetEngine({ storageDir: dir, now: () => now });
+    await engine1.init();
+
+    // Relevant changes: care action + token_usage budget override + exhaustion dismissal
+    await engine1.dispatchCareAction({ type: 'feed', charCount: 400, attachedFiles: 1 });
+    engine1.dispatchAgentEvent({ type: 'token_usage', tokensUsed: 9_000, tokenBudget: 10_000 });
+    await engine1.dispatchCareAction({ type: 'confirm_handoff', accepted: false });
+
+    // Wait briefly for non-blocking agent-event flush and reload in a fresh engine instance (no explicit flush())
+    await new Promise((r) => setTimeout(r, 30));
+    const engine2 = new PetEngine({ storageDir: dir, now: () => now });
+    await engine2.init();
+    const snap2 = engine2.getSnapshot();
+    expect(snap2.needs.hunger).toBe(100);
+    expect(snap2.tokens.used).toBe(9_000);
+    expect(snap2.tokens.budget).toBe(10_000);
+    expect(snap2.pendingExhaustionPrompt).toBeNull();
+
+    // 30s periodic autosave during tick() progression
+    now += 30_000;
+    engine2.dispatchAgentEvent({ type: 'thinking_start' });
+    engine2.tick();
+    await new Promise((r) => setTimeout(r, 30));
+
+    const engine3 = new PetEngine({ storageDir: dir, now: () => now });
+    await engine3.init();
+    expect(engine3.getSnapshot().needs.hydration).toBeLessThan(90);
+  });
 });

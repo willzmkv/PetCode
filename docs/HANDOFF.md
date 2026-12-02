@@ -33,7 +33,7 @@
 - [x] Task 5: `NeedsManager`, `HandoffWriter` (`.md`) e `PetStorage` atômico
 - [x] Task 6: `PetStateMachine` (P1–P4 + autonomia) e `PetEngine`
 - [x] Task 7: Parser de comandos + simulador `/sim`
-- [x] Task 8: Ink TUI Layout A (`src/tui/`) + `src/index.ts` + verificação completa (`124` testes Bun + `21` testes Python + `tsc --noEmit` + smoke CLI)
+- [x] Task 8: Ink TUI Layout A (`src/tui/`) + `src/index.ts` + verificação completa (`126` testes Bun + `21` testes Python + `tsc --noEmit` + smoke CLI)
 
 ### Subprojeto 2 — Núcleo Agêntico & Ferramentas
 - [ ] **PRÓXIMO PASSO EXATO**: Brainstorming & Spec do Subprojeto 2 (`src/agent/` + tools locais `read_file`/`write_file`/`edit_file`/`grep`/`glob`/`bash` + acoplamento real ao `AgentEventBus` + `/compact` ligado ao `/bath` + geração real via LLM do `.md` de exaustão + `/resume <handoff.md>`)
