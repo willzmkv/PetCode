@@ -1,0 +1,202 @@
+import { describe, expect, it } from 'bun:test';
+import { PET_SPECIES } from '../src/contracts/pet';
+import { parseCommandInput } from '../src/tui/command-parser';
+
+describe('command-parser', () => {
+  it('parses /feed with text and @file references', () => {
+    const cmd = parseCommandInput('/feed revisar @src/app.ts e @package.json');
+    expect(cmd.kind).toBe('care');
+    if (cmd.kind === 'care' && cmd.action.type === 'feed') {
+      expect(cmd.action.attachedFiles).toBe(2);
+      expect(cmd.action.charCount).toBeGreaterThan(20);
+      expect(cmd.action.label).toBe('revisar @src/app.ts e @package.json');
+    }
+  });
+
+  it('parses /config key=value overrides', () => {
+    const cmd = parseCommandInput('/config workHours=6 tokenBudget=100000 exhaustionPct=80');
+    expect(cmd.kind).toBe('care');
+    if (cmd.kind === 'care' && cmd.action.type === 'update_config') {
+      expect(cmd.action.patch.workDurationMinutes).toBe(360);
+      expect(cmd.action.patch.tokenBudget).toBe(100000);
+      expect(cmd.action.patch.exhaustionThresholdPct).toBe(80);
+    }
+  });
+
+  it('parses /switch-pet and /sim commands and treats plain text as prompt', () => {
+    expect(parseCommandInput('/switch-pet gato')).toEqual({
+      kind: 'care',
+      action: { type: 'switch_pet', petId: 'gato' },
+    });
+    expect(parseCommandInput('/sim write src/main.ts')).toEqual({
+      kind: 'sim',
+      subcommand: 'write',
+      args: ['src/main.ts'],
+    });
+    expect(parseCommandInput('Corrija bug em @src/index.ts')).toEqual({
+      kind: 'prompt',
+      text: 'Corrija bug em @src/index.ts',
+      charCount: 28,
+      attachedFiles: 1,
+    });
+  });
+
+  it('parses all care commands and normalizes command head casing', () => {
+    expect(parseCommandInput('/feed')).toEqual({
+      kind: 'care',
+      action: { type: 'feed', charCount: 0, attachedFiles: 0, label: '' },
+    });
+    expect(parseCommandInput('/water')).toEqual({ kind: 'care', action: { type: 'water' } });
+    expect(parseCommandInput('/bath')).toEqual({ kind: 'care', action: { type: 'bath' } });
+    expect(parseCommandInput('/play')).toEqual({ kind: 'care', action: { type: 'play' } });
+    expect(parseCommandInput('/pet')).toEqual({ kind: 'care', action: { type: 'pet' } });
+    expect(parseCommandInput('/sleep')).toEqual({ kind: 'care', action: { type: 'sleep' } });
+    expect(parseCommandInput('/wake')).toEqual({ kind: 'care', action: { type: 'wake' } });
+    expect(parseCommandInput('/heal')).toEqual({ kind: 'care', action: { type: 'heal' } });
+    expect(parseCommandInput('  /WATER  ')).toEqual({ kind: 'care', action: { type: 'water' } });
+    expect(parseCommandInput('/FEED   @src/a.ts')).toEqual({
+      kind: 'care',
+      action: { type: 'feed', charCount: 9, attachedFiles: 1, label: '@src/a.ts' },
+    });
+  });
+
+  it('parses all meta commands (/help, /quit, /exit, /status)', () => {
+    expect(parseCommandInput('/help')).toEqual({ kind: 'meta', command: 'help' });
+    expect(parseCommandInput('/quit')).toEqual({ kind: 'meta', command: 'quit' });
+    expect(parseCommandInput('/exit')).toEqual({ kind: 'meta', command: 'quit' });
+    expect(parseCommandInput('/status')).toEqual({ kind: 'meta', command: 'status' });
+    expect(parseCommandInput('/HELP')).toEqual({ kind: 'meta', command: 'help' });
+    expect(parseCommandInput('/EXIT')).toEqual({ kind: 'meta', command: 'quit' });
+  });
+
+  it('returns error for blank, whitespace-only, or unknown slash commands', () => {
+    expect(parseCommandInput('').kind).toBe('error');
+    expect(parseCommandInput('   \t\n  ').kind).toBe('error');
+
+    const unknown = parseCommandInput('/desconhecido foo');
+    expect(unknown.kind).toBe('error');
+    if (unknown.kind === 'error') {
+      expect(unknown.message).toContain('/desconhecido');
+    }
+  });
+
+  it('does not count email addresses as @file attachments while counting @files at start or after spaces', () => {
+    expect(parseCommandInput('Contato dev@example.com e admin@test.org')).toEqual({
+      kind: 'prompt',
+      text: 'Contato dev@example.com e admin@test.org',
+      charCount: 40,
+      attachedFiles: 0,
+    });
+
+    expect(parseCommandInput('@src/index.ts verificar e-mail dev@example.com e @README.md')).toEqual({
+      kind: 'prompt',
+      text: '@src/index.ts verificar e-mail dev@example.com e @README.md',
+      charCount: 59,
+      attachedFiles: 2,
+    });
+
+    expect(parseCommandInput('comparar @a.ts @b.ts')).toEqual({
+      kind: 'prompt',
+      text: 'comparar @a.ts @b.ts',
+      charCount: 20,
+      attachedFiles: 2,
+    });
+  });
+
+  it('validates /switch-pet species and normalizes casing', () => {
+    for (const species of PET_SPECIES) {
+      expect(parseCommandInput(`/switch-pet ${species.toUpperCase()}`)).toEqual({
+        kind: 'care',
+        action: { type: 'switch_pet', petId: species },
+      });
+    }
+
+    expect(parseCommandInput('/switch-pet').kind).toBe('error');
+    expect(parseCommandInput('/switch-pet hamster').kind).toBe('error');
+    expect(parseCommandInput('/switch-pet gato snoopy').kind).toBe('error');
+  });
+
+  it('supports /config workMinutes, autonomySeconds, and fractional workHours within bounds', () => {
+    expect(parseCommandInput('/config workMinutes=45 autonomySeconds=15')).toEqual({
+      kind: 'care',
+      action: {
+        type: 'update_config',
+        patch: { workDurationMinutes: 45, autonomyIdleSeconds: 15 },
+      },
+    });
+
+    expect(
+      parseCommandInput('/config workHours=0.5 tokenBudget=1000 exhaustionPct=10 autonomySeconds=3')
+    ).toEqual({
+      kind: 'care',
+      action: {
+        type: 'update_config',
+        patch: {
+          workDurationMinutes: 30,
+          tokenBudget: 1000,
+          exhaustionThresholdPct: 10,
+          autonomyIdleSeconds: 3,
+        },
+      },
+    });
+
+    expect(
+      parseCommandInput('/config workHours=24 exhaustionPct=99 autonomySeconds=300')
+    ).toEqual({
+      kind: 'care',
+      action: {
+        type: 'update_config',
+        patch: {
+          workDurationMinutes: 1440,
+          exhaustionThresholdPct: 99,
+          autonomyIdleSeconds: 300,
+        },
+      },
+    });
+  });
+
+  it('rejects /config validation errors cleanly instead of ignoring bad tokens', () => {
+    const invalidInputs = [
+      '/config',
+      '/config workHours',
+      '/config =8',
+      '/config workHours=',
+      '/config workHours=8=2',
+      '/config invalidKey=10',
+      '/config workHours=8 invalidKey=10',
+      '/config workHours=abc',
+      '/config tokenBudget=NaN',
+      '/config autonomySeconds=Infinity',
+      '/config workHours=0',
+      '/config workHours=-2',
+      '/config workHours=0.001',
+      '/config workHours=24.5',
+      '/config workHours=25',
+      '/config workMinutes=0',
+      '/config workMinutes=1441',
+      '/config workMinutes=30.5',
+      '/config tokenBudget=999',
+      '/config tokenBudget=1000.5',
+      '/config exhaustionPct=9',
+      '/config exhaustionPct=100',
+      '/config exhaustionPct=85.5',
+      '/config autonomySeconds=2',
+      '/config autonomySeconds=301',
+      '/config autonomySeconds=10.5',
+    ];
+
+    for (const input of invalidInputs) {
+      const parsed = parseCommandInput(input);
+      expect(parsed.kind).toBe('error');
+    }
+  });
+
+  it('validates /sim subcommand presence and normalizes subcommand casing without altering args', () => {
+    expect(parseCommandInput('/sim').kind).toBe('error');
+    expect(parseCommandInput('/SIM WRITE src/MyFile.ts')).toEqual({
+      kind: 'sim',
+      subcommand: 'write',
+      args: ['src/MyFile.ts'],
+    });
+  });
+});
