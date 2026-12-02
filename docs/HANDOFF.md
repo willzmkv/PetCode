@@ -1,8 +1,9 @@
 # PetCode — Documento de Handoff / Continuidade
 
-**Última atualização**: 2026-11-30  
-**Pasta do projeto**: `D:\PetCode`  
-**Fase atual**: Subprojeto 1 — Plano de Implementação concluído e pronto para execução (Tasks 1–8)
+**Última atualização**: 2026-12-01  
+**Pasta do projeto**: `D:\Nova pasta` *(originalmente `D:\PetCode`)*  
+**Branch / Worktree**: `feat/subproject-1` em `.worktrees/subproject1`  
+**Fase atual**: Subprojeto 1 concluído e validado — pronto para integração e início do **Subprojeto 2 (Núcleo Agêntico)**
 
 ---
 
@@ -25,18 +26,17 @@
 - [x] Cópia das imagens de referência para `docs/references/`
 - [x] Spec escrita e commitada em `docs/superpowers/specs/2026-11-30-petcode-subproject1-sprites-pet-engine-design.md`
 - [x] Plano detalhado de implementação escrito e commitado em `docs/superpowers/plans/2026-11-30-petcode-subproject1-implementation.md`
-- [ ] **PRÓXIMO PASSO EXATO**: Executar o plano do Subprojeto 1 (Tasks 1–8) via `subagent-driven-development` ou `executing-plans`
-- [ ] Task 1: Scaffolding Bun/TS + Contratos (`src/contracts/`)
-- [ ] Task 2: Extrator `tools/sheet-extractor/` + extrair `snoopy.pet.json` e validar preview HTML
-- [ ] Task 3: `sprite-loader.ts` + pacotes nativos `coelho`, `cachorro`, `gato` e `galinha` em `assets/pets/`
-- [ ] Task 4: `Framebuffer48x36`, overlays pixelados e renderizador Half-Block monocromático
-- [ ] Task 5: `NeedsManager`, `HandoffWriter` (`.md`) e `PetStorage` atômico
-- [ ] Task 6: `PetStateMachine` (P1–P4 + autonomia) e `PetEngine`
-- [ ] Task 7: Parser de comandos + simulador `/sim`
-- [ ] Task 8: Ink TUI Layout A (`src/tui/`) + `src/index.ts` + verificação completa
+- [x] Task 1: Scaffolding Bun/TS + Contratos (`src/contracts/`)
+- [x] Task 2: Extrator `tools/sheet-extractor/` + extrair `snoopy.pet.json` e validar preview HTML
+- [x] Task 3: `sprite-loader.ts` + pacotes nativos `coelho`, `cachorro`, `gato` e `galinha` em `assets/pets/`
+- [x] Task 4: `Framebuffer48x36`, overlays pixelados e renderizador Half-Block monocromático
+- [x] Task 5: `NeedsManager`, `HandoffWriter` (`.md`) e `PetStorage` atômico
+- [x] Task 6: `PetStateMachine` (P1–P4 + autonomia) e `PetEngine`
+- [x] Task 7: Parser de comandos + simulador `/sim`
+- [x] Task 8: Ink TUI Layout A (`src/tui/`) + `src/index.ts` + verificação completa (`124` testes Bun + `21` testes Python + `tsc --noEmit` + smoke CLI)
 
 ### Subprojeto 2 — Núcleo Agêntico & Ferramentas
-- [ ] Brainstorming & Spec do Subprojeto 2 (`src/agent/` + tools + acoplamento real ao `AgentEventBus` + `/compact` + geração real via LLM do `.md` de exaustão)
+- [ ] **PRÓXIMO PASSO EXATO**: Brainstorming & Spec do Subprojeto 2 (`src/agent/` + tools locais `read_file`/`write_file`/`edit_file`/`grep`/`glob`/`bash` + acoplamento real ao `AgentEventBus` + `/compact` ligado ao `/bath` + geração real via LLM do `.md` de exaustão + `/resume <handoff.md>`)
 
 ### Subprojeto 3 — Adaptadores Multi-API & OAuth
 - [ ] Brainstorming & Spec do Subprojeto 3 (`src/providers/`: OpenCode, Claude/Anthropic, OpenAI/ChatGPT, Google/OAuth oficial)

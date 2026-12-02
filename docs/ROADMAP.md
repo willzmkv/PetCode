@@ -22,7 +22,7 @@ Este documento registra a decomposição do projeto **PetCode** em **3 subprojet
 
 ## Mapa dos 3 Subprojetos
 
-### Subprojeto 1 — Pipeline de Sprites, Motor Visual/Autônomo & TUI Layout A *(Em Andamento — Spec Concluída)*
+### Subprojeto 1 — Pipeline de Sprites, Motor Visual/Autônomo & TUI Layout A *(Concluído)*
 - **Escopo**:
   1. `tools/sheet-extractor/`: extrator Python que separa os quadros de pranchas de referência (`docs/references/snoopy-sheet-ref.png`), limpa alpha/ruído, extrai contorno 1-bit, alinha pela base em `32×24`, exporta `.pet.json` e gera HTML de conferência visual.
   2. `assets/pets/*.pet.json`: 5 pets iniciais (`snoopy`, `coelho`, `cachorro`, `gato`, `galinha`) nos 19 estados canônicos + fallback inteligente.
@@ -30,16 +30,16 @@ Este documento registra a decomposição do projeto **PetCode** em **3 subprojet
   4. `src/tui/`: shell Ink Layout A + comandos slash + `/sim` para simular todos os eventos de agente ao vivo.
 - **Spec**: [`docs/superpowers/specs/2026-11-30-petcode-subproject1-sprites-pet-engine-design.md`](superpowers/specs/2026-11-30-petcode-subproject1-sprites-pet-engine-design.md)
 - **Plano**: [`docs/superpowers/plans/2026-11-30-petcode-subproject1-implementation.md`](superpowers/plans/2026-11-30-petcode-subproject1-implementation.md)
-- **Status**: `[x] Brainstorming concluído` → `[x] Spec aprovada` → `[x] Plano escrito` → `[ ] Execução & Testes (Tasks 1–8)`
+- **Status**: `[x] Brainstorming concluído` → `[x] Spec aprovada` → `[x] Plano escrito` → `[x] Execução & Testes (Tasks 1–8)`
 
-### Subprojeto 2 — Núcleo Agêntico & Ferramentas de Código *(Planejado)*
+### Subprojeto 2 — Núcleo Agêntico & Ferramentas de Código *(Próxima Etapa)*
 - **Pré-requisito**: Subprojeto 1 concluído e testado.
 - **Escopo**:
   1. `src/agent/`: loop agêntico completo (streaming de reasoning/thinking, tool calling, aprovações de escrita/execução).
   2. Ferramentas locais: `read_file`, `write_file`, `edit_file`, `grep`/`glob`, `bash`/PowerShell.
   3. Acoplamento real ao `AgentEventBus`: `thinking` → nuvem `...`, `read_file`/`grep` → `LER` (livro), `edit_file`/`write_file` → `ESCREVER` (caderno), `bash` → `EXERCÍCIO`, falha repetida → `DOENTE`, susto → `ASSUSTADO`, conclusão → `FELIZ`.
   4. Integração real do `/bath` com `/compact` de histórico e geração real via LLM do relatório `.md` de exaustão/energia + comando `/resume <handoff.md>`.
-- **Status**: `[ ] Aguardando Subprojeto 1`
+- **Status**: `[ ] Pronto para iniciar (Brainstorming & Spec)`
 
 ### Subprojeto 3 — Adaptadores Multi-Provedor & OAuth *(Planejado)*
 - **Pré-requisito**: Subprojeto 2 concluído e testado.
