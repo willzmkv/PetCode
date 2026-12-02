@@ -1,9 +1,10 @@
 import { readdir } from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { Box, Text, useApp, useStdout } from 'ink';
+import { Box, Text, useApp, useStdout, type Key } from 'ink';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { AgentRuntime } from '../agent/runtime';
 import { maskSecret } from '../auth/auth-store';
+import { DEFAULT_MODELS, PROVIDER_IDS, type ProviderId } from '../auth/types';
 import type { PetSnapshot } from '../contracts/events';
 import type { CareActionResult, PetEngine } from '../pet-engine/pet-engine';
 import { runSimCommand } from '../simulator/agent-simulator';
@@ -12,6 +13,12 @@ import { parseCommandInput } from './command-parser';
 import { CommandInput } from './components/CommandInput';
 import { EventStream, type LogEntry } from './components/EventStream';
 import { ExhaustionBanner } from './components/ExhaustionBanner';
+import {
+  InteractivePicker,
+  processListPickerKey,
+  processTextPickerKey,
+  type PickerOption,
+} from './components/InteractivePicker';
 import { PetSidebar } from './components/PetSidebar';
 import { TopDock } from './components/TopDock';
 import { scanWorkspaceFiles } from './file-index';
@@ -35,6 +42,12 @@ export interface AppProps {
   onQuit?: () => void;
 }
 
+type ActivePickerState =
+  | null
+  | { kind: 'model'; selectedIndex: number }
+  | { kind: 'auth'; selectedIndex: number }
+  | { kind: 'auth-secret'; provider: ProviderId; value: string }
+  | { kind: 'skills'; selectedIndex: number };
 interface PendingApprovalState {
   command: string;
   reasons: string[];
@@ -88,6 +101,12 @@ export const App: React.FC<AppProps> = ({
   } | null>(null);
   const [isAgentBusy, setIsAgentBusy] = useState(false);
   const [spinnerIdx, setSpinnerIdx] = useState(0);
+  const [activePicker, setActivePicker] = useState<ActivePickerState>(null);
+  const activePickerRef = useRef<ActivePickerState>(null);
+  const updateActivePicker = useCallback((next: ActivePickerState) => {
+    activePickerRef.current = next;
+    setActivePicker(next);
+  }, []);
 
   const initialRuntime = runtime?.getState();
   const initialConnected = Boolean(
@@ -552,6 +571,12 @@ export const App: React.FC<AppProps> = ({
             appendLog('[aviso] Runtime agêntico não inicializado.');
             return;
           }
+          if (raw.trim().toLowerCase() === '/auth') {
+            const initId = runtime.getState().provider;
+            const idx = Math.max(0, PROVIDER_IDS.indexOf(initId));
+            updateActivePicker({ kind: 'auth', selectedIndex: idx });
+            return;
+          }
           if (parsed.subcommand === 'login' && parsed.credential) {
             appendLog(`> /auth login ${parsed.provider} ${maskSecret(parsed.credential)}`);
           }
@@ -584,10 +609,8 @@ export const App: React.FC<AppProps> = ({
           try {
             if (!parsed.spec) {
               const st = runtime.getState();
-              appendLog(`Modelo ativo: ${st.provider}/${st.model}`);
-              appendLog(
-                'Opções: /model claude-cli | codex-cli | google-oauth/gemini-2.5-flash | anthropic-api/claude-sonnet-4-20250514 | openai-api/gpt-4o'
-              );
+              const idx = Math.max(0, PROVIDER_IDS.indexOf(st.provider));
+              updateActivePicker({ kind: 'model', selectedIndex: idx });
               return;
             }
             const updated = await runtime.setModel(parsed.spec);
@@ -602,6 +625,10 @@ export const App: React.FC<AppProps> = ({
         case 'skills': {
           if (!runtime) {
             appendLog('[aviso] Runtime agêntico não inicializado.');
+            return;
+          }
+          if (raw.trim().toLowerCase() === '/skills') {
+            updateActivePicker({ kind: 'skills', selectedIndex: 0 });
             return;
           }
           try {
@@ -826,18 +853,247 @@ export const App: React.FC<AppProps> = ({
     : 'PETCODE AGENT (MODO OFFLINE)';
 
   const showDisconnectedCallout = Boolean(
-    runtimeState && !runtimeState.hasAnyAuth && !bannerMessage
+    runtimeState && !runtimeState.hasAnyAuth && !bannerMessage && !activePicker
   );
 
   const statusHint = bannerMessage
     ? 'Ação pendente · [S/Enter] confirmar · [N/Esc] recusar'
-    : isAgentBusy && runtimeState
-      ? `${spinnerChar} Trabalhando com ${runtimeState.provider}/${runtimeState.model}... · [Esc] ou /abort cancelar`
-      : runtimeState && !runtimeState.hasAnyAuth
-        ? '○ Desconectado · digite /auth login claude-cli (ou codex-cli / google-oauth / anthropic-api)'
-        : runtimeState
-          ? `● ${runtimeState.provider}/${runtimeState.model} · [Enter] enviar · [/] cmd · [$] skills · [@] arq · [←→] cursor · [↑↓] hist`
-          : undefined;
+    : activePicker
+      ? 'Seletor aberto · use ↑↓ / 1-9 / Enter / Esc'
+      : isAgentBusy && runtimeState
+        ? `${spinnerChar} Trabalhando com ${runtimeState.provider}/${runtimeState.model}... · [Esc] ou /abort cancelar`
+        : runtimeState && !runtimeState.hasAnyAuth
+          ? '○ Desconectado · [Ctrl+P] provedor · ou /auth login'
+          : runtimeState
+            ? `● ${runtimeState.provider}/${runtimeState.model} · [Ctrl+P] provedor · [/] cmd · [$] skills · [@] arq`
+            : undefined;
+
+  const modelPickerOptions: PickerOption[] = runtimeState
+    ? [
+        {
+          id: 'claude-cli',
+          label: 'claude-cli/default',
+          description: 'Anthropic via navegador (Claude CLI)',
+          badge: `${runtimeState.provider === 'claude-cli' ? '*' : ' '} ${
+            runtimeState.connectedProviders['claude-cli'] ? '●' : '○'
+          }`,
+        },
+        {
+          id: 'codex-cli',
+          label: 'codex-cli/default',
+          description: 'OpenAI via navegador (Codex CLI)',
+          badge: `${runtimeState.provider === 'codex-cli' ? '*' : ' '} ${
+            runtimeState.connectedProviders['codex-cli'] ? '●' : '○'
+          }`,
+        },
+        {
+          id: `anthropic-api/${DEFAULT_MODELS['anthropic-api']}`,
+          label: `anthropic-api/${DEFAULT_MODELS['anthropic-api']}`,
+          description: 'Anthropic Messages API (API Key Console)',
+          badge: `${runtimeState.provider === 'anthropic-api' ? '*' : ' '} ${
+            runtimeState.connectedProviders['anthropic-api'] ? '●' : '○'
+          }`,
+        },
+        {
+          id: `openai-api/${DEFAULT_MODELS['openai-api']}`,
+          label: `openai-api/${DEFAULT_MODELS['openai-api']}`,
+          description: 'OpenAI API Direct (API Key)',
+          badge: `${runtimeState.provider === 'openai-api' ? '*' : ' '} ${
+            runtimeState.connectedProviders['openai-api'] ? '●' : '○'
+          }`,
+        },
+        {
+          id: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
+          label: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
+          description: 'Google Gemini (OAuth 2.0 PKCE ou API Key)',
+          badge: `${runtimeState.provider === 'google-oauth' ? '*' : ' '} ${
+            runtimeState.connectedProviders['google-oauth'] ? '●' : '○'
+          }`,
+        },
+      ]
+    : [];
+
+  const authPickerOptions: PickerOption[] = runtimeState
+    ? PROVIDER_IDS.map((prov) => {
+        const isConn = Boolean(runtimeState.connectedProviders[prov]);
+        const actionDesc =
+          prov === 'claude-cli'
+            ? 'Conectar via navegador oficial (claude auth)'
+            : prov === 'codex-cli'
+              ? 'Conectar via navegador/device oficial (codex)'
+              : prov === 'google-oauth'
+                ? 'OAuth PKCE navegador (client_secret.json) ou GEMINI_API_KEY'
+                : prov === 'anthropic-api'
+                  ? 'Configurar ANTHROPIC_API_KEY (Console)'
+                  : 'Configurar OPENAI_API_KEY';
+        return {
+          id: prov,
+          label: prov,
+          description: actionDesc,
+          badge: isConn ? '[Conectado]' : '[Desconectado]',
+        };
+      })
+    : [];
+
+  const skillPickerOptions: PickerOption[] = skillsList.map((s) => ({
+    id: s.slug,
+    label: `$${s.slug}`,
+    description: s.description,
+    badge: s.disabled ? '[off]' : '[on]',
+  }));
+
+  const openModelPicker = useCallback(() => {
+    if (!runtime || bannerMessage) return;
+    if (activePickerRef.current?.kind === 'model') {
+      updateActivePicker(null);
+      return;
+    }
+    const st = runtime.getState();
+    updateActivePicker({
+      kind: 'model',
+      selectedIndex: Math.max(0, PROVIDER_IDS.indexOf(st.provider)),
+    });
+  }, [bannerMessage, runtime, updateActivePicker]);
+
+  const handleModelSelect = useCallback(
+    (opt: PickerOption) => {
+      if (!runtime) return;
+      const targetProv = opt.id.split('/')[0] as ProviderId;
+      const isConn = Boolean(runtime.getState().connectedProviders[targetProv]);
+      if (
+        !isConn &&
+        (targetProv === 'anthropic-api' ||
+          targetProv === 'openai-api' ||
+          targetProv === 'google-oauth')
+      ) {
+        updateActivePicker({ kind: 'auth-secret', provider: targetProv, value: '' });
+        return;
+      }
+      updateActivePicker(null);
+      void runtime
+        .setModel(opt.id)
+        .then((updated) => {
+          appendLog(`Provedor/modelo atualizado: ${updated.provider}/${updated.model}`);
+          syncRuntimeUi();
+        })
+        .catch((err) => appendLog(`[erro] ${formatError(err)}`));
+    },
+    [appendLog, runtime, syncRuntimeUi, updateActivePicker]
+  );
+
+  const handleAuthSelect = useCallback(
+    (opt: PickerOption) => {
+      if (!runtime) return;
+      const targetProv = opt.id as ProviderId;
+      if (targetProv === 'claude-cli' || targetProv === 'codex-cli') {
+        updateActivePicker(null);
+        appendLog(`[auth] Conectando ${targetProv} via CLI oficial...`);
+        void runtime
+          .login(targetProv)
+          .then((res) => {
+            appendLog(res.ok ? res.message : `[erro] ${res.message}`);
+            syncRuntimeUi();
+          })
+          .catch((err) => appendLog(`[erro] ${formatError(err)}`));
+        return;
+      }
+      updateActivePicker({ kind: 'auth-secret', provider: targetProv, value: '' });
+    },
+    [appendLog, runtime, syncRuntimeUi, updateActivePicker]
+  );
+
+  const handleAuthSecretSubmit = useCallback(
+    (prov: ProviderId, val: string) => {
+      if (!runtime) return;
+      updateActivePicker(null);
+      void runtime
+        .login(prov, val || undefined)
+        .then((res) => {
+          appendLog(res.ok ? res.message : `[erro] ${res.message}`);
+          syncRuntimeUi();
+        })
+        .catch((err) => appendLog(`[erro] ${formatError(err)}`));
+    },
+    [appendLog, runtime, syncRuntimeUi, updateActivePicker]
+  );
+
+  const handleSkillSelect = useCallback(
+    (opt: PickerOption) => {
+      if (!runtime) return;
+      const target = skillsList.find((s) => s.slug === opt.id);
+      if (!target) return;
+      void runtime
+        .setSkillEnabled(target.slug, target.disabled)
+        .then((res) => {
+          appendLog(`[skills] ${res.message}`);
+          syncRuntimeUi();
+        })
+        .catch((err) => appendLog(`[erro] ${formatError(err)}`));
+    },
+    [appendLog, runtime, skillsList, syncRuntimeUi]
+  );
+
+  const interceptPickerKey = useCallback(
+    (input: string, key: Key): boolean => {
+      const picker = activePickerRef.current;
+      if (!picker || !runtime) return false;
+
+      if (picker.kind === 'auth-secret') {
+        const action = processTextPickerKey({
+          currentValue: picker.value,
+          allowEmpty: picker.provider === 'google-oauth',
+          input,
+          key,
+        });
+        if (action.type === 'cancel') {
+          updateActivePicker(null);
+        } else if (action.type === 'update') {
+          updateActivePicker({ ...picker, value: action.nextValue });
+        } else if (action.type === 'submit') {
+          handleAuthSecretSubmit(picker.provider, action.value);
+        }
+        return true;
+      }
+
+      const opts =
+        picker.kind === 'model'
+          ? modelPickerOptions
+          : picker.kind === 'auth'
+            ? authPickerOptions
+            : skillPickerOptions;
+      const action = processListPickerKey({
+        len: opts.length,
+        currentIndex: picker.selectedIndex,
+        allowNumberShortcuts: picker.kind !== 'skills',
+        input,
+        key,
+      });
+
+      if (action.type === 'cancel') {
+        updateActivePicker(null);
+      } else if (action.type === 'move') {
+        updateActivePicker({ ...picker, selectedIndex: action.nextIndex });
+      } else if (action.type === 'select') {
+        const chosen = opts[action.index];
+        if (!chosen) return true;
+        if (picker.kind === 'model') handleModelSelect(chosen);
+        else if (picker.kind === 'auth') handleAuthSelect(chosen);
+        else handleSkillSelect(chosen);
+      }
+      return true;
+    },
+    [
+      authPickerOptions,
+      handleAuthSecretSubmit,
+      handleAuthSelect,
+      handleModelSelect,
+      handleSkillSelect,
+      modelPickerOptions,
+      runtime,
+      skillPickerOptions,
+      updateActivePicker,
+    ]
+  );
 
   return (
     <Box flexDirection={isSidebar ? 'row' : 'column'} padding={isCompact ? 1 : 0}>
@@ -888,14 +1144,68 @@ export const App: React.FC<AppProps> = ({
         {showDisconnectedCallout && (
           <Box borderStyle="single" paddingX={1} marginBottom={1}>
             <Text bold wrap="truncate-end">
-              ○ Nenhum provedor conectado — use /auth login
-              &lt;claude-cli|codex-cli|google-oauth|anthropic-api|openai-api&gt;
+              ○ Nenhum provedor conectado — use /auth ou Ctrl+P
             </Text>
           </Box>
+        )}
+        {activePicker?.kind === 'model' && runtime && (
+          <InteractivePicker
+            mode="list"
+            title="SELECIONAR PROVEDOR / MODELO"
+            subtitle="Escolha com ↑↓ ou teclas 1-5 e pressione Enter (● conectado · ○ sem credencial)"
+            options={modelPickerOptions}
+            selectedIndex={activePicker.selectedIndex}
+            maxVisible={isCompact ? 4 : 6}
+          />
+        )}
+        {activePicker?.kind === 'auth' && runtime && (
+          <InteractivePicker
+            mode="list"
+            title="AUTENTICAÇÃO DE PROVEDORES (/auth)"
+            subtitle="Selecione o provedor para conectar ou ativar:"
+            options={authPickerOptions}
+            selectedIndex={activePicker.selectedIndex}
+            maxVisible={isCompact ? 4 : 6}
+          />
+        )}
+        {activePicker?.kind === 'auth-secret' && runtime && (
+          <InteractivePicker
+            mode="text"
+            title={
+              activePicker.provider === 'google-oauth'
+                ? 'Conectar google-oauth (OAuth Desktop ou API Key)'
+                : `Digite a chave para ${activePicker.provider}`
+            }
+            subtitle={
+              activePicker.provider === 'google-oauth'
+                ? 'Informe caminho de client_secret.json (ou chave AIza..., ou Enter para env var)'
+                : 'Sua chave será salva apenas em ~/.petcode/auth.json (mascarada na tela)'
+            }
+            value={activePicker.value}
+            placeholder={
+              activePicker.provider === 'google-oauth'
+                ? 'client_secret.json ou AIza...'
+                : 'sk-...'
+            }
+            secret={activePicker.provider !== 'google-oauth'}
+          />
+        )}
+        {activePicker?.kind === 'skills' && runtime && (
+          <InteractivePicker
+            mode="list"
+            title={`BIBLIOTECA DE SKILLS (${skillsList.length} encontradas)`}
+            subtitle="Enter alterna ativar/desativar na sessão · Esc fecha"
+            options={skillPickerOptions}
+            selectedIndex={activePicker.selectedIndex}
+            allowNumberShortcuts={false}
+            maxVisible={isCompact ? 4 : 8}
+          />
         )}
         <CommandInput
           onSubmit={handleSubmit}
           onInputEnd={handleInputEnd}
+          onOpenModelPicker={openModelPicker}
+          onInterceptKey={interceptPickerKey}
           onEscapeWhenIdle={() => {
             if (pendingApprovalRef.current) {
               const p = pendingApprovalRef.current;
@@ -914,7 +1224,7 @@ export const App: React.FC<AppProps> = ({
           skills={skillsList}
           connectedProviders={runtimeState?.connectedProviders}
           statusHint={statusHint}
-          suggestionsEnabled={!bannerMessage}
+          suggestionsEnabled={!bannerMessage && !activePicker}
           maxVisibleSuggestions={isCompact ? 3 : 6}
           showDescriptions={!isCompact}
         />

@@ -918,4 +918,61 @@ describe('TUI Layout A', () => {
     expect(dockOut).toContain('93 ativas');
     expect(dockOut).toContain('/auth');
   });
+
+  it('opens interactive /model & /auth keyboard pickers, supports arrows/numbers/Ctrl+P, and masks API key entry', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'petcode-picker-'));
+    tempDirs.push(root);
+    const ws = join(root, 'ws');
+    const storageDir = join(ws, '.petcode');
+    const userDir = join(root, 'user');
+    const engine = new PetEngine({ storageDir });
+    await engine.init();
+
+    const runtime = new AgentRuntime({
+      workspaceRoot: ws,
+      userConfigDir: userDir,
+      homeDir: userDir,
+      env: {},
+      cliRunner: async (args) => {
+        if (args[0] === 'claude' || args[0] === 'codex') {
+          return { installed: true, exitCode: 0, stdout: '{"loggedIn":true}', stderr: '' };
+        }
+        return { installed: false, exitCode: 127, stdout: '', stderr: '' };
+      },
+    });
+    await runtime.init();
+
+    const { stdin, lastFrame } = render(
+      <App engine={engine} runtime={runtime} initialColumns={95} workspaceFiles={[]} />
+    );
+    await waitForFrame(lastFrame, (out) => out.includes('CONEXÃO & ATALHOS'));
+    await flushEffects();
+
+    // 1. Bare /model opens interactive picker -> DownArrow + Enter switches to codex-cli
+    stdin.write('/model\r');
+    await waitForFrame(lastFrame, (out) => out.includes('SELECIONAR PROVEDOR'));
+    stdin.write('\x1b[B'); // Down to codex-cli
+    stdin.write('\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Provedor/modelo atualizado: codex-cli'));
+    expect(runtime.getState().provider).toBe('codex-cli');
+
+    // 2. Ctrl+P opens picker directly -> pressing '1' selects claude-cli immediately
+    stdin.write('\x10'); // Ctrl+P
+    await waitForFrame(lastFrame, (out) => out.includes('SELECIONAR PROVEDOR'));
+    stdin.write('1');
+    await waitForFrame(lastFrame, (out) => out.includes('Provedor/modelo atualizado: claude-cli'));
+    expect(runtime.getState().provider).toBe('claude-cli');
+
+    // 3. Bare /auth opens auth picker -> selecting anthropic-api (3) prompts inline masked secret input
+    stdin.write('/auth\r');
+    await waitForFrame(lastFrame, (out) => out.includes('AUTENTICAÇÃO DE PROVEDORES'));
+    stdin.write('3'); // 1:claude-cli, 2:codex-cli, 3:anthropic-api, 4:openai-api, 5:google-oauth
+    await waitForFrame(lastFrame, (out) => out.includes('Digite a chave'));
+    stdin.write('sk-ant-picker-secret-8888');
+    const maskedFrame = await waitForFrame(lastFrame, (out) => out.includes('****'));
+    expect(maskedFrame).not.toContain('sk-ant-picker-secret-8888');
+    stdin.write('\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Chave salva para anthropic-api'));
+    expect(runtime.getState().provider).toBe('anthropic-api');
+  });
 });

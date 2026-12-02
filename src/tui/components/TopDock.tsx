@@ -63,16 +63,16 @@ export const TopDock: React.FC<TopDockProps> = React.memo(
               <Text wrap="truncate-end">Status: {statusText}</Text>
               <Box flexDirection="column" marginTop={1}>
                 <Text dimColor wrap="truncate-end">
-                  /auth login   conectar CLI/OAuth
+                  /model [Ctrl+P]  trocar provedor
                 </Text>
                 <Text dimColor wrap="truncate-end">
-                  /skills       ver/ativar skills
+                  /auth            conectar login
                 </Text>
                 <Text dimColor wrap="truncate-end">
-                  /compact      banho + resumir
+                  /skills          gerenciar skills
                 </Text>
                 <Text dimColor wrap="truncate-end">
-                  /resume /help listar comandos
+                  /compact /resume /help
                 </Text>
               </Box>
             </Box>

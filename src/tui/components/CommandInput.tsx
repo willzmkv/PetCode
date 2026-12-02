@@ -1,4 +1,4 @@
-import { Box, Text, useInput, useStdin } from 'ink';
+import { Box, Text, useInput, useStdin, type Key } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
 import type { ProviderId } from '../../auth/types';
 import type { SkillEntry } from '../../skills/types';
@@ -13,10 +13,13 @@ export interface CommandInputProps {
   onSubmit: (value: string) => void;
   onInputEnd?: () => void;
   onEscapeWhenIdle?: () => void;
+  onOpenModelPicker?: () => void;
+  onInterceptKey?: (input: string, key: Key) => boolean;
   workspaceFiles?: readonly string[];
   skills?: readonly SkillEntry[];
   connectedProviders?: Partial<Record<ProviderId, boolean>>;
   statusHint?: string;
+  disabled?: boolean;
   suggestionsEnabled?: boolean;
   maxVisibleSuggestions?: number;
   showDescriptions?: boolean;
@@ -73,10 +76,13 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   onSubmit,
   onInputEnd,
   onEscapeWhenIdle,
+  onOpenModelPicker,
+  onInterceptKey,
   workspaceFiles = [],
   skills = [],
   connectedProviders,
   statusHint,
+  disabled = false,
   suggestionsEnabled = true,
   maxVisibleSuggestions = DEFAULT_MAX_VISIBLE_SUGGESTIONS,
   showDescriptions = true,
@@ -98,6 +104,8 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   const onSubmitRef = useRef(onSubmit);
   const onInputEndRef = useRef(onInputEnd);
   const onEscapeWhenIdleRef = useRef(onEscapeWhenIdle);
+  const onOpenModelPickerRef = useRef(onOpenModelPicker);
+  const onInterceptKeyRef = useRef(onInterceptKey);
   const workspaceFilesRef = useRef(workspaceFiles);
   const skillsRef = useRef(skills);
   const connectedProvidersRef = useRef(connectedProviders);
@@ -109,6 +117,8 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   onSubmitRef.current = onSubmit;
   onInputEndRef.current = onInputEnd;
   onEscapeWhenIdleRef.current = onEscapeWhenIdle;
+  onOpenModelPickerRef.current = onOpenModelPicker;
+  onInterceptKeyRef.current = onInterceptKey;
   workspaceFilesRef.current = workspaceFiles;
   skillsRef.current = skills;
   connectedProvidersRef.current = connectedProviders;
@@ -160,6 +170,11 @@ export const CommandInput: React.FC<CommandInputProps> = ({
 
   useInput(
     (input, key) => {
+      if (onInterceptKeyRef.current?.(input, key)) {
+        pendingCrRef.current = false;
+        return;
+      }
+
       if (key.escape) {
         pendingCrRef.current = false;
         const active = getActiveSuggestions(valueRef.current);
@@ -279,6 +294,12 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         return;
       }
 
+      if (key.ctrl && input.toLowerCase() === 'p') {
+        pendingCrRef.current = false;
+        onOpenModelPickerRef.current?.();
+        return;
+      }
+
       if (key.ctrl || key.meta) {
         pendingCrRef.current = false;
         return;
@@ -358,7 +379,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   }, [rawModeActive, stdin]);
 
   const suggestions =
-    rawModeActive && suggestionsEnabled && dismissedForValue !== value
+    rawModeActive && !disabled && suggestionsEnabled && dismissedForValue !== value
       ? getAutocompleteSuggestions(value, workspaceFiles, skills, connectedProviders)
       : [];
   const maxVisible = Math.max(1, maxVisibleSuggestions);
