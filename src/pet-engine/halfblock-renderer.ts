@@ -1,4 +1,8 @@
-import type { Framebuffer48x36 } from './framebuffer';
+export interface ReadableFramebuffer {
+  readonly width: number;
+  readonly height: number;
+  getPixel(x: number, y: number): boolean;
+}
 
 function pixelPairToHalfBlock(top: boolean, bottom: boolean): string {
   if (top && bottom) return '█';
@@ -11,7 +15,7 @@ function pixelPairToHalfBlock(top: boolean, bottom: boolean): string {
  * Convert a 48x36 monochrome framebuffer into 18 lines of 48 Unicode Half-Block
  * characters with zero ANSI escape codes so terminal theme colors are inherited.
  */
-export function renderHalfBlocks(fb: Framebuffer48x36): string[] {
+export function renderHalfBlocks(fb: ReadableFramebuffer): string[] {
   const lines: string[] = [];
   for (let y = 0; y < fb.height; y += 2) {
     let row = '';

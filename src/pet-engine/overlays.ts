@@ -3,33 +3,33 @@ import type { PetStateName } from '../contracts/pet';
 export type OverlaySubMode = 'dots' | 'idea' | 'none';
 
 export interface OverlayPlacement {
-  matrix: string[];
+  matrix: readonly string[];
   placement: 'bubble' | 'front_floor';
 }
 
-function makeThoughtBubble(dotCount: 1 | 2 | 3): string[] {
-  const dots =
-    dotCount === 1
-      ? '#  ##          #'
-      : dotCount === 2
-        ? '#  ##  ##      #'
-        : '#  ##  ##  ##  #';
+function makeThoughtBubble(dotsLine: string): readonly string[] {
   return [
     '   ##########   ',
     ' ##          ## ',
     '#              #',
-    dots.padEnd(16, ' ').slice(0, 15) + '#',
-    dots.padEnd(16, ' ').slice(0, 15) + '#',
+    dotsLine,
+    dotsLine,
     '#              #',
     ' ##          ## ',
     '   ##########   ',
     '     ##         ',
     '    ##          ',
     '   #            ',
-  ];
+  ] as const;
 }
 
-const IDEA_BUBBLE = [
+const THOUGHT_BUBBLES: readonly (readonly string[])[] = [
+  makeThoughtBubble('#  ##          #'),
+  makeThoughtBubble('#  ##  ##      #'),
+  makeThoughtBubble('#  ##  ##  ##  #'),
+] as const;
+
+const IDEA_BUBBLE: readonly string[] = [
   '   ##########   ',
   ' ##    ##    ## ',
   '#     ####     #',
@@ -40,95 +40,95 @@ const IDEA_BUBBLE = [
   '   ##########   ',
   '     ##         ',
   '    ##          ',
-];
+] as const;
 
-const SLEEP_Z_LOW = [
+const SLEEP_Z_LOW: readonly string[] = [
   '        ',
   '        ',
   ' ####   ',
   '   #    ',
   '  #     ',
   ' ####   ',
-];
+] as const;
 
-const SLEEP_Z_HIGH = [
+const SLEEP_Z_HIGH: readonly string[] = [
   '   #### ',
   '     #  ',
   '    #   ',
   '   #### ',
   ' ###    ',
   ' ###    ',
-];
+] as const;
 
-const HEART_BUBBLE = [
+const HEART_BUBBLE: readonly string[] = [
   '  ##  ##  ',
   ' ######## ',
   ' ######## ',
   '  ######  ',
   '   ####   ',
   '    ##    ',
-];
+] as const;
 
-const BANG_ONE = [
+const BANG_ONE: readonly string[] = [
   '  ##  ',
   '  ##  ',
   '  ##  ',
   '  ##  ',
   '      ',
   '  ##  ',
-];
+] as const;
 
-const BANG_TWO = [
+const BANG_TWO: readonly string[] = [
   ' ##  ## ',
   ' ##  ## ',
   ' ##  ## ',
   ' ##  ## ',
   '        ',
   ' ##  ## ',
-];
+] as const;
 
-const SICK_DIZZY = [
+const SICK_DIZZY: readonly string[] = [
   '  ####  ',
   ' #    # ',
   '   ## # ',
   ' #  #   ',
   '  ##    ',
-];
+] as const;
 
-const BOOK_PROP = [
+const BOOK_PROP: readonly string[] = [
   '########',
   '#  ##  #',
   '#  ##  #',
   '########',
-];
+] as const;
 
-const NOTEBOOK_PROP = [
+const NOTEBOOK_PROP: readonly string[] = [
   ' #######',
   ' # ### #',
   ' # ### #',
   '########',
-];
+] as const;
 
-const BOWL_PROP = [
+const BOWL_PROP: readonly string[] = [
   '        ',
   '########',
   ' ###### ',
   '  ####  ',
-];
+] as const;
 
-const CUP_PROP = [
+const CUP_PROP: readonly string[] = [
   '  ####  ',
   '  #  ## ',
   '  ####  ',
   '  ####  ',
-];
+] as const;
 
-const BATH_BUBBLES = [
+const BATH_BUBBLES: readonly string[] = [
   ' #   ## ',
   '###  ## ',
   ' #    # ',
   '   ##   ',
-];
+] as const;
 
 const STATIC_OVERLAYS: Partial<Record<PetStateName, OverlayPlacement>> = {
   interacting: { matrix: HEART_BUBBLE, placement: 'bubble' },
@@ -154,8 +154,8 @@ export function getOverlayPlacement(
 
   if (state === 'thinking') {
     if (subMode === 'idea') return { matrix: IDEA_BUBBLE, placement: 'bubble' };
-    const phase = (Math.floor(safeTick / 2) % 3) + 1;
-    return { matrix: makeThoughtBubble(phase as 1 | 2 | 3), placement: 'bubble' };
+    const phaseIndex = Math.floor(safeTick / 2) % THOUGHT_BUBBLES.length;
+    return { matrix: THOUGHT_BUBBLES[phaseIndex], placement: 'bubble' };
   }
 
   if (state === 'sleeping') {
