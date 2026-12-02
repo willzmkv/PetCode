@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -963,10 +963,10 @@ describe('TUI Layout A', () => {
     await waitForFrame(lastFrame, (out) => out.includes('Provedor/modelo atualizado: claude-cli'));
     expect(runtime.getState().provider).toBe('claude-cli');
 
-    // 3. Bare /auth opens auth picker -> selecting anthropic-api (3) prompts inline masked secret input
+    // 3. Bare /auth opens auth picker -> selecting anthropic-api (5) prompts inline masked secret input
     stdin.write('/auth\r');
     await waitForFrame(lastFrame, (out) => out.includes('AUTENTICAÇÃO DE PROVEDORES'));
-    stdin.write('3'); // 1:claude-cli, 2:codex-cli, 3:anthropic-api, 4:openai-api, 5:google-oauth
+    stdin.write('5'); // 1:claude-cli, 2:codex-cli, 3:agy-cli, 4:google-oauth, 5:anthropic-api, 6:openai-api
     await waitForFrame(lastFrame, (out) => out.includes('Digite a chave'));
     stdin.write('sk-ant-picker-secret-8888');
     const maskedFrame = await waitForFrame(lastFrame, (out) => out.includes('****'));
@@ -974,5 +974,73 @@ describe('TUI Layout A', () => {
     stdin.write('\r');
     await waitForFrame(lastFrame, (out) => out.includes('Chave salva para anthropic-api'));
     expect(runtime.getState().provider).toBe('anthropic-api');
+  });
+
+  it('opens google-oauth browser flow in one click from /auth picker and shows agy-cli', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'petcode-tui-goauth-'));
+    tempDirs.push(root);
+    const ws = join(root, 'ws');
+    const storageDir = join(ws, '.petcode');
+    const userDir = join(root, 'user');
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(
+      join(ws, 'client_secret_tui.json'),
+      JSON.stringify({
+        installed: {
+          client_id: 'tui-client-1.apps.googleusercontent.com',
+          client_secret: 'tui-sec-1',
+          auth_uri: 'https://accounts.google.com/o/oauth2/auth',
+          token_uri: 'https://oauth2.googleapis.com/token',
+        },
+      }),
+      'utf8'
+    );
+
+    const engine = new PetEngine({ storageDir });
+    await engine.init();
+
+    let browserOpened = false;
+    const runtime = new AgentRuntime({
+      workspaceRoot: ws,
+      userConfigDir: userDir,
+      homeDir: userDir,
+      env: {},
+      cliRunner: async () => ({ installed: false, exitCode: 127, stdout: '', stderr: '' }),
+      openBrowser: async (rawUrl) => {
+        browserOpened = true;
+        const parsed = new URL(rawUrl);
+        const redirectUri = parsed.searchParams.get('redirect_uri')!;
+        const state = parsed.searchParams.get('state')!;
+        await fetch(`${redirectUri}?code=tui-code&state=${encodeURIComponent(state)}`);
+      },
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            access_token: 'ya29.tui-token',
+            expires_in: 3600,
+            token_type: 'Bearer',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        ),
+    });
+    await runtime.init();
+
+    const { stdin, lastFrame } = render(
+      <App engine={engine} runtime={runtime} initialColumns={95} workspaceFiles={[]} />
+    );
+    await waitForFrame(lastFrame, (out) => out.includes('CONEXÃO & ATALHOS'));
+    await flushEffects();
+
+    stdin.write('/auth\r');
+    const authFrame = await waitForFrame(lastFrame, (out) => out.includes('AUTENTICAÇÃO DE PROVEDORES'));
+    expect(authFrame).toContain('agy-cli');
+    expect(authFrame).toContain('google-oauth');
+
+    stdin.write('4'); // 4:google-oauth -> triggers 1-click browser login immediately
+    await waitForFrame(lastFrame, (out) =>
+      out.includes('Google OAuth autenticado via navegador com sucesso')
+    );
+    expect(browserOpened).toBe(true);
+    expect(runtime.getState().provider).toBe('google-oauth');
   });
 });

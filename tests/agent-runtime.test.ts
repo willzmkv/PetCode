@@ -304,4 +304,135 @@ describe('AgentRuntime & compaction & resume', () => {
     expect(res.text).toBe('Feito via Claude CLI');
     expect(res.sessionId).toBe('claude-s-1');
   });
+
+  it('delegates turns cleanly to agy-cli Antigravity bridge and preserves conversation_id', async () => {
+    const root = await makeTempDir('petcode-rt-agy-');
+    const ws = join(root, 'ws');
+    const userDir = join(root, 'user');
+    await mkdir(ws, { recursive: true });
+
+    const seenEvents: AgentEvent[] = [];
+    const runtime = new AgentRuntime({
+      workspaceRoot: ws,
+      userConfigDir: userDir,
+      homeDir: userDir,
+      env: {},
+      cliRunner: async (args) => {
+        if (args[0] === 'agy') {
+          return {
+            installed: true,
+            exitCode: 0,
+            stdout: 'Available models:\n  gemini-4-neon-high\n  claude-sonnet-5-5-high\n',
+            stderr: '',
+          };
+        }
+        return { installed: false, exitCode: 127, stdout: '', stderr: '' };
+      },
+      cliSpawnFn: async () =>
+        makeCliProc([
+          JSON.stringify({ event: 'init', conversation_id: 'agy-conv-1' }),
+          JSON.stringify({
+            event: 'step_update',
+            step_update: {
+              state: 'DONE',
+              step_type: 'agent_response',
+              text_delta: 'Olá do Antigravity!',
+              usage: { input_tokens: 15, output_tokens: 6, total_tokens: 21 },
+            },
+          }),
+          JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'agy-conv-1',
+              status: 'SUCCESS',
+              response: 'Olá do Antigravity!',
+              usage: { input_tokens: 15, output_tokens: 6, total_tokens: 21 },
+            },
+          }),
+        ]),
+    });
+
+    await runtime.init();
+    expect(runtime.getState().provider).toBe('agy-cli');
+    expect(runtime.getState().connectedProviders['agy-cli']).toBe(true);
+
+    const res = await runtime.runTurn('Oi Agy', {
+      onAgentEvent: (ev) => seenEvents.push(ev),
+      onStreamDelta: () => undefined,
+      onLog: () => undefined,
+      onApprovalRequired: async () => false,
+    });
+    expect(res.text).toBe('Olá do Antigravity!');
+    expect(res.sessionId).toBe('agy-conv-1');
+    expect(seenEvents.some((ev) => ev.type === 'token_usage')).toBe(true);
+  });
+
+  it('auto-detects workspace client_secret.json and persists reusable OAuth config for 1-click browser login', async () => {
+    const root = await makeTempDir('petcode-rt-goauth-');
+    const ws = join(root, 'ws');
+    const userDir = join(root, 'user');
+    await mkdir(ws, { recursive: true });
+
+    const clientSecretPath = join(ws, 'client_secret_test.json');
+    await writeFile(
+      clientSecretPath,
+      JSON.stringify({
+        installed: {
+          client_id: 'auto-client-123.apps.googleusercontent.com',
+          client_secret: 'sec-123',
+          auth_uri: 'https://accounts.google.com/o/oauth2/auth',
+          token_uri: 'https://oauth2.googleapis.com/token',
+        },
+      }),
+      'utf8'
+    );
+
+    const openedUrls: string[] = [];
+    const runtime = new AgentRuntime({
+      workspaceRoot: ws,
+      userConfigDir: userDir,
+      homeDir: userDir,
+      env: {},
+      cliRunner: async () => ({ installed: false, exitCode: 127, stdout: '', stderr: '' }),
+      openBrowser: async (rawUrl) => {
+        openedUrls.push(rawUrl);
+        const parsed = new URL(rawUrl);
+        const redirectUri = parsed.searchParams.get('redirect_uri')!;
+        const state = parsed.searchParams.get('state')!;
+        await fetch(`${redirectUri}?code=auth-code-1&state=${encodeURIComponent(state)}`);
+      },
+      fetchFn: async (input) => {
+        if (String(input).includes('oauth2.googleapis.com/token')) {
+          return new Response(
+            JSON.stringify({
+              access_token: 'ya29.loopback-token',
+              refresh_token: '1//refresh-token',
+              expires_in: 3600,
+              token_type: 'Bearer',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+
+    await runtime.init();
+    expect(await runtime.hasGoogleOAuthClientConfig()).toBe(true);
+
+    const loginRes = await runtime.login('google-oauth');
+    expect(loginRes.ok).toBe(true);
+    expect(openedUrls.length).toBe(1);
+    expect(openedUrls[0]).toContain('accounts.google.com');
+    expect(runtime.getState().provider).toBe('google-oauth');
+
+    const stored = await runtime.authStore.load();
+    expect(stored.oauthClients?.['google-oauth']?.clientId).toBe(
+      'auto-client-123.apps.googleusercontent.com'
+    );
+
+    // Even after removing client_secret_test.json from workspace, saved oauthClients keeps 1-click ready
+    await rm(clientSecretPath, { force: true });
+    expect(await runtime.hasGoogleOAuthClientConfig()).toBe(true);
+  });
 });

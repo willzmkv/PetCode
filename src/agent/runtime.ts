@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -9,6 +9,7 @@ import {
   runOfficialCliLogin,
   runOfficialCliLogout,
   type CliCommandRunner,
+  type CliProviderId,
 } from '../auth/cli-status';
 import {
   GOOGLE_GEMINI_SCOPE,
@@ -23,12 +24,14 @@ import { SettingsStore } from '../auth/settings-store';
 import {
   DEFAULT_MODELS,
   PROVIDER_IDS,
+  type OAuthClientConfig,
   type OAuthCredential,
   type ProviderId,
 } from '../auth/types';
 import type { HandoffAgentSummary } from '../contracts/events';
 import { findLatestHandoffReport, parseHandoffReport } from '../pet-engine/handoff-writer';
 import { AnthropicApiProvider } from '../providers/anthropic-api';
+import { AgyCliBridge } from '../providers/cli-bridge/agy-cli';
 import { ClaudeCliBridge } from '../providers/cli-bridge/claude-cli';
 import { CodexCliBridge } from '../providers/cli-bridge/codex-cli';
 import type { CliSpawnFn } from '../providers/cli-bridge/types';
@@ -55,9 +58,14 @@ function isProviderId(raw: string): raw is ProviderId {
   return (PROVIDER_IDS as readonly string[]).includes(raw);
 }
 
+function isCliProvider(provider: string): provider is CliProviderId {
+  return provider === 'claude-cli' || provider === 'codex-cli' || provider === 'agy-cli';
+}
+
 /** Unified agent runtime coordinating Skills, Auth/OAuth, Direct SSE Providers, CLI Bridges, and Compaction. */
 export class AgentRuntime {
   readonly workspaceRoot: string;
+  readonly userConfigDir: string;
   readonly settingsStore: SettingsStore;
   readonly authStore: AuthStore;
   readonly skills: SkillRegistry;
@@ -74,11 +82,12 @@ export class AgentRuntime {
   private readonly googleProvider: GoogleGeminiProvider;
   private readonly claudeBridge: ClaudeCliBridge;
   private readonly codexBridge: CodexCliBridge;
+  private readonly agyBridge: AgyCliBridge;
 
   private activeProvider: ProviderId = 'claude-cli';
   private activeModel: string = DEFAULT_MODELS['claude-cli'];
   private history: ChatMessage[] = [];
-  private cliSessions: Partial<Record<'claude-cli' | 'codex-cli', string>> = {};
+  private cliSessions: Partial<Record<CliProviderId, string>> = {};
   private connectedProviders: Partial<Record<ProviderId, boolean>> = {};
   private pendingCliContextPrefix: string | null = null;
   private initialized = false;
@@ -86,6 +95,7 @@ export class AgentRuntime {
   constructor(options: AgentRuntimeOptions = {}) {
     this.workspaceRoot = resolve(options.workspaceRoot ?? process.cwd());
     const userDir = options.userConfigDir ?? join(options.homeDir ?? homedir(), '.petcode');
+    this.userConfigDir = userDir;
     this.env = options.env ?? process.env;
     this.fetchFn = options.fetchFn;
     this.openBrowser = options.openBrowser;
@@ -136,6 +146,7 @@ export class AgentRuntime {
     const spawnFn: CliSpawnFn | undefined = options.cliSpawnFn;
     this.claudeBridge = new ClaudeCliBridge(spawnFn);
     this.codexBridge = new CodexCliBridge(spawnFn);
+    this.agyBridge = new AgyCliBridge(spawnFn);
   }
 
   /** Load settings, index global/project skills (e.g. `~/.agents/skills`), and detect default active provider. */
@@ -163,10 +174,9 @@ export class AgentRuntime {
   }
 
   getState(): AgentRuntimeState {
-    const cliSessionId =
-      this.activeProvider === 'claude-cli' || this.activeProvider === 'codex-cli'
-        ? this.cliSessions[this.activeProvider]
-        : undefined;
+    const cliSessionId = isCliProvider(this.activeProvider)
+      ? this.cliSessions[this.activeProvider]
+      : undefined;
 
     return {
       provider: this.activeProvider,
@@ -180,11 +190,17 @@ export class AgentRuntime {
     };
   }
 
+  async hasGoogleOAuthClientConfig(): Promise<boolean> {
+    return Boolean(await this.resolveGoogleOAuthClientConfig());
+  }
+
   async getAuthStatusReport(): Promise<ProviderAuthStatus[]> {
-    const [authData, claudeStat, codexStat] = await Promise.all([
+    const [authData, claudeStat, codexStat, agyStat, googleClient] = await Promise.all([
       this.authStore.load(),
       probeCliAuthStatus('claude-cli', this.cliRunner),
       probeCliAuthStatus('codex-cli', this.cliRunner),
+      probeCliAuthStatus('agy-cli', this.cliRunner),
+      this.resolveGoogleOAuthClientConfig(),
     ]);
 
     const antKey = this.authStore.resolveApiKey('anthropic-api', authData, this.env);
@@ -211,15 +227,25 @@ export class AgentRuntime {
         cliStatus: codexStat,
       },
       {
+        provider: 'agy-cli',
+        active: this.activeProvider === 'agy-cli',
+        configured: agyStat.loggedIn,
+        method: 'Antigravity CLI (agy)',
+        detail: agyStat.detail,
+        cliStatus: agyStat,
+      },
+      {
         provider: 'google-oauth',
         active: this.activeProvider === 'google-oauth',
         configured: Boolean(gooOAuth || gooKey),
-        method: gooOAuth ? 'OAuth 2.0 PKCE' : 'API Key',
+        method: gooOAuth || googleClient ? 'OAuth 2.0 PKCE' : 'API Key',
         detail: gooOAuth
           ? `OAuth conectado (expira em ${new Date(gooOAuth.expiresAt).toLocaleTimeString()})`
           : gooKey
             ? `GEMINI_API_KEY (${maskSecret(gooKey)})`
-            : 'Não autenticado',
+            : googleClient
+              ? 'Client OAuth pronto — [Enter] abre navegador'
+              : 'Não autenticado',
       },
       {
         provider: 'anthropic-api',
@@ -256,7 +282,7 @@ export class AgentRuntime {
       };
     }
 
-    if (normalized === 'claude-cli' || normalized === 'codex-cli') {
+    if (isCliProvider(normalized)) {
       const res = await runOfficialCliLogin(normalized, this.cliRunner);
       if (res.ok) {
         this.connectedProviders[normalized] = true;
@@ -283,10 +309,11 @@ export class AgentRuntime {
     }
 
     // google-oauth: accepts either Gemini API key (`AIza...`), path to Google Desktop client_secret.json,
-    // or uses GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET from env for browser PKCE flow.
+    // saved/auto-detected OAuth client config, or GOOGLE_OAUTH_CLIENT_ID from env for browser PKCE flow.
     const arg = credentialArg?.trim();
     if (arg && /^AIza[A-Za-z0-9_-]{10,}$/.test(arg)) {
       await this.authStore.setApiKey('google-oauth', arg);
+      this.connectedProviders['google-oauth'] = true;
       await this.switchActiveProvider('google-oauth');
       return {
         ok: true,
@@ -294,39 +321,26 @@ export class AgentRuntime {
       };
     }
 
-    let clientId = this.env.GOOGLE_OAUTH_CLIENT_ID?.trim();
-    let clientSecret = this.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim();
-    let authUrl = GOOGLE_OAUTH_AUTH_URL;
-    let tokenUrl = GOOGLE_OAUTH_TOKEN_URL;
-
-    if (arg && existsSync(resolve(this.workspaceRoot, arg))) {
-      const parsed = await parseGoogleDesktopClientSecret(resolve(this.workspaceRoot, arg));
-      clientId = parsed.clientId;
-      clientSecret = parsed.clientSecret;
-      authUrl = parsed.authorizationEndpoint;
-      tokenUrl = parsed.tokenEndpoint;
-    } else if (arg) {
-      clientId = arg;
-    }
-
-    if (!clientId) {
+    const clientCfg = await this.resolveGoogleOAuthClientConfig(arg);
+    if (!clientCfg) {
       return {
         ok: false,
         message:
-          'Informe o caminho do client_secret.json OAuth Desktop (/auth login google-oauth caminho/client_secret.json), GOOGLE_OAUTH_CLIENT_ID ou uma chave Gemini.',
+          'Informe o caminho do client_secret.json OAuth Desktop (ou salve client_secret_*.json no workspace / .petcode), GOOGLE_OAUTH_CLIENT_ID, uma chave AIza..., ou conecte via agy-cli.',
       };
     }
 
     const cred = await runPkceLoopbackLogin(
       {
-        clientId,
-        clientSecret,
-        authorizationEndpoint: authUrl,
-        tokenEndpoint: tokenUrl,
+        clientId: clientCfg.clientId,
+        clientSecret: clientCfg.clientSecret,
+        authorizationEndpoint: clientCfg.authorizationEndpoint ?? GOOGLE_OAUTH_AUTH_URL,
+        tokenEndpoint: clientCfg.tokenEndpoint ?? GOOGLE_OAUTH_TOKEN_URL,
         scope: GOOGLE_GEMINI_SCOPE,
       },
       { fetchFn: this.fetchFn, openBrowser: this.openBrowser }
     );
+    await this.authStore.setOAuthClientConfig('google-oauth', clientCfg);
     await this.authStore.setOAuthCredential('google-oauth', cred);
     this.connectedProviders['google-oauth'] = true;
     await this.switchActiveProvider('google-oauth');
@@ -341,7 +355,7 @@ export class AgentRuntime {
     if (!isProviderId(normalized)) {
       return { ok: false, message: `Provedor inválido: "${providerInput}".` };
     }
-    if (normalized === 'claude-cli' || normalized === 'codex-cli') {
+    if (isCliProvider(normalized)) {
       delete this.cliSessions[normalized];
       const res = await runOfficialCliLogout(normalized, this.cliRunner);
       if (res.ok) {
@@ -455,8 +469,8 @@ export class AgentRuntime {
       ? `${this.pendingCliContextPrefix}\n\n${prep.augmentedPrompt}`
       : prep.augmentedPrompt;
 
-    if (this.activeProvider === 'claude-cli' || this.activeProvider === 'codex-cli') {
-      const bridge = this.activeProvider === 'claude-cli' ? this.claudeBridge : this.codexBridge;
+    if (isCliProvider(this.activeProvider)) {
+      const bridge = this.getCliBridge(this.activeProvider);
       const out = await bridge.runTurn({
         prompt: turnPrompt,
         cwd: this.workspaceRoot,
@@ -517,10 +531,9 @@ export class AgentRuntime {
 
   /** Compact older history via LLM (when direct provider is active) or deterministic extraction. */
   async compactHistory(signal?: AbortSignal): Promise<CompactionResult> {
-    const directProvider =
-      this.activeProvider === 'claude-cli' || this.activeProvider === 'codex-cli'
-        ? undefined
-        : this.getDirectProvider(this.activeProvider);
+    const directProvider = isCliProvider(this.activeProvider)
+      ? undefined
+      : this.getDirectProvider(this.activeProvider);
 
     const beforeCount = this.history.length;
     const res = await compactConversation({
@@ -533,7 +546,7 @@ export class AgentRuntime {
 
     if (res.compacted) {
       this.history = res.nextMessages;
-      if (this.activeProvider === 'claude-cli' || this.activeProvider === 'codex-cli') {
+      if (isCliProvider(this.activeProvider)) {
         delete this.cliSessions[this.activeProvider];
         this.pendingCliContextPrefix = res.summaryText;
       }
@@ -554,14 +567,12 @@ export class AgentRuntime {
     telemetry: { recentEvents: readonly string[]; touchedFiles: readonly string[] },
     signal?: AbortSignal
   ): Promise<HandoffAgentSummary> {
-    const directProvider =
-      this.activeProvider === 'claude-cli' || this.activeProvider === 'codex-cli'
-        ? undefined
-        : this.getDirectProvider(this.activeProvider);
-    const sessionId =
-      this.activeProvider === 'claude-cli' || this.activeProvider === 'codex-cli'
-        ? this.cliSessions[this.activeProvider]
-        : undefined;
+    const directProvider = isCliProvider(this.activeProvider)
+      ? undefined
+      : this.getDirectProvider(this.activeProvider);
+    const sessionId = isCliProvider(this.activeProvider)
+      ? this.cliSessions[this.activeProvider]
+      : undefined;
 
     return generateHandoffSummary({
       messages: this.history,
@@ -620,7 +631,7 @@ export class AgentRuntime {
     if (
       parsed.sessionId &&
       parsed.provider &&
-      (parsed.provider === 'claude-cli' || parsed.provider === 'codex-cli') &&
+      isCliProvider(parsed.provider) &&
       parsed.provider === this.activeProvider
     ) {
       this.cliSessions[parsed.provider] = parsed.sessionId;
@@ -636,12 +647,103 @@ export class AgentRuntime {
     };
   }
 
+  private getCliBridge(id: CliProviderId) {
+    if (id === 'claude-cli') return this.claudeBridge;
+    if (id === 'codex-cli') return this.codexBridge;
+    return this.agyBridge;
+  }
+
   private getDirectProvider(
     id: 'anthropic-api' | 'openai-api' | 'google-oauth'
   ): LlmProvider {
     if (id === 'anthropic-api') return this.anthropicProvider;
     if (id === 'openai-api') return this.openAiProvider;
     return this.googleProvider;
+  }
+
+  private findGoogleClientSecretFile(): string | undefined {
+    const searchDirs = Array.from(new Set([this.workspaceRoot, this.userConfigDir]));
+    for (const dir of searchDirs) {
+      if (!existsSync(dir)) continue;
+      try {
+        const matches = readdirSync(dir)
+          .filter((name) => /^client_secret.*\.json$/i.test(name))
+          .sort();
+        if (matches[0]) {
+          return join(dir, matches[0]);
+        }
+      } catch {
+        // ignore unreadable directories during auto-discovery
+      }
+    }
+    return undefined;
+  }
+
+  private async resolveGoogleOAuthClientConfig(
+    explicitArg?: string
+  ): Promise<OAuthClientConfig | undefined> {
+    const clean = explicitArg?.trim();
+    if (clean) {
+      const candidatePath = resolve(this.workspaceRoot, clean);
+      if (existsSync(candidatePath)) {
+        const parsed = await parseGoogleDesktopClientSecret(candidatePath);
+        return {
+          clientId: parsed.clientId,
+          clientSecret: parsed.clientSecret,
+          authorizationEndpoint: parsed.authorizationEndpoint,
+          tokenEndpoint: parsed.tokenEndpoint,
+        };
+      }
+      return {
+        clientId: clean,
+        clientSecret: this.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim(),
+        authorizationEndpoint: GOOGLE_OAUTH_AUTH_URL,
+        tokenEndpoint: GOOGLE_OAUTH_TOKEN_URL,
+      };
+    }
+
+    const envClientId = this.env.GOOGLE_OAUTH_CLIENT_ID?.trim();
+    if (envClientId) {
+      return {
+        clientId: envClientId,
+        clientSecret: this.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim(),
+        authorizationEndpoint: GOOGLE_OAUTH_AUTH_URL,
+        tokenEndpoint: GOOGLE_OAUTH_TOKEN_URL,
+      };
+    }
+
+    const authData = await this.authStore.load();
+    const saved = authData.oauthClients?.['google-oauth'];
+    if (saved?.clientId) {
+      return saved;
+    }
+
+    const existingOAuth = authData.oauth['google-oauth'];
+    if (existingOAuth?.clientId) {
+      return {
+        clientId: existingOAuth.clientId,
+        clientSecret: existingOAuth.clientSecret,
+        authorizationEndpoint: GOOGLE_OAUTH_AUTH_URL,
+        tokenEndpoint: existingOAuth.tokenEndpoint ?? GOOGLE_OAUTH_TOKEN_URL,
+      };
+    }
+
+    const detectedFile = this.findGoogleClientSecretFile();
+    if (detectedFile) {
+      try {
+        const parsed = await parseGoogleDesktopClientSecret(detectedFile);
+        return {
+          clientId: parsed.clientId,
+          clientSecret: parsed.clientSecret,
+          authorizationEndpoint: parsed.authorizationEndpoint,
+          tokenEndpoint: parsed.tokenEndpoint,
+        };
+      } catch {
+        return undefined;
+      }
+    }
+
+    return undefined;
   }
 
   private async switchActiveProvider(next: ProviderId): Promise<void> {

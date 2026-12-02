@@ -171,5 +171,28 @@ describe('CLI auth status probing', () => {
     }));
     expect(codexMissing.installed).toBe(false);
     expect(codexMissing.loggedIn).toBe(false);
+
+    const agyOk = await probeCliAuthStatus('agy-cli', async () => ({
+      installed: true,
+      exitCode: 0,
+      stdout: 'gemini-4-neon-high\tGemini 4 Neon (High)\nclaude-opus-5-5-high\tClaude Opus 5.5\n',
+      stderr: '',
+    }));
+    expect(agyOk.installed).toBe(true);
+    expect(agyOk.loggedIn).toBe(true);
+    expect(agyOk.detail).toContain('2 modelos');
+  });
+
+  it('persists reusable OAuth client config in AuthStore for one-click browser re-login', async () => {
+    const root = await makeTempDir('petcode-oauth-cfg-');
+    const auth = new AuthStore(root);
+    await auth.setOAuthClientConfig('google-oauth', {
+      clientId: 'saved-desktop.apps.googleusercontent.com',
+      clientSecret: 'saved-secret',
+    });
+    const loaded = await auth.load();
+    expect(loaded.oauthClients?.['google-oauth']?.clientId).toBe(
+      'saved-desktop.apps.googleusercontent.com'
+    );
   });
 });

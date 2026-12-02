@@ -4,10 +4,18 @@ import { z } from 'zod';
 import { readValidatedJson, writeAtomicJson } from './json-file';
 import type {
   ApiKeyProviderId,
+  OAuthClientConfig,
   OAuthCredential,
   OAuthProviderId,
   PersistedAuthData,
 } from './types';
+
+const OAuthClientConfigSchema = z.object({
+  clientId: z.string().min(1),
+  clientSecret: z.string().optional(),
+  authorizationEndpoint: z.string().url().optional(),
+  tokenEndpoint: z.string().url().optional(),
+});
 
 const OAuthCredentialSchema = z.object({
   accessToken: z.string().min(1),
@@ -33,10 +41,16 @@ const PersistedAuthSchema = z.object({
       'openai-api': OAuthCredentialSchema.optional(),
     })
     .default({}),
+  oauthClients: z
+    .object({
+      'google-oauth': OAuthClientConfigSchema.optional(),
+      'openai-api': OAuthClientConfigSchema.optional(),
+    })
+    .optional(),
 });
 
 function emptyAuthData(): PersistedAuthData {
-  return { apiKeys: {}, oauth: {} };
+  return { apiKeys: {}, oauth: {}, oauthClients: {} };
 }
 
 /** Mask API keys and bearer tokens cleanly so secrets never leak into logs or EventStream. */
@@ -89,6 +103,17 @@ export class AuthStore {
     });
   }
 
+  async setOAuthClientConfig(
+    provider: OAuthProviderId,
+    config: OAuthClientConfig
+  ): Promise<void> {
+    const current = await this.load();
+    await this.save({
+      ...current,
+      oauthClients: { ...(current.oauthClients ?? {}), [provider]: config },
+    });
+  }
+
   async clearProvider(provider: ApiKeyProviderId | OAuthProviderId): Promise<void> {
     const current = await this.load();
     const nextApiKeys = { ...current.apiKeys };
@@ -97,7 +122,11 @@ export class AuthStore {
     if (provider === 'google-oauth' || provider === 'openai-api') {
       delete nextOAuth[provider];
     }
-    await this.save({ apiKeys: nextApiKeys, oauth: nextOAuth });
+    await this.save({
+      apiKeys: nextApiKeys,
+      oauth: nextOAuth,
+      ...(current.oauthClients ? { oauthClients: current.oauthClients } : {}),
+    });
   }
 
   resolveApiKey(

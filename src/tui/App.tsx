@@ -115,7 +115,7 @@ export const App: React.FC<AppProps> = ({
   const welcomeMessage = initialRuntime
     ? initialConnected
       ? `● Conectado em ${initialRuntime.provider}/${initialRuntime.model} (${initialRuntime.enabledSkillsCount} skills). Digite um prompt ou /help.`
-      : '○ Nenhum provedor conectado ainda. Use /auth login <claude-cli|codex-cli|google-oauth|anthropic-api|openai-api>.'
+      : '○ Nenhum provedor conectado ainda. Use /auth ou Ctrl+P (ex: agy-cli, claude-cli, codex-cli, google-oauth).'
     : WELCOME_LOG_OFFLINE;
 
   const nextLogIdRef = useRef((initialLogs?.length ?? 0) + 2);
@@ -887,6 +887,22 @@ export const App: React.FC<AppProps> = ({
           }`,
         },
         {
+          id: 'agy-cli',
+          label: 'agy-cli/default',
+          description: 'Google Antigravity CLI (Gemini / Claude via agy)',
+          badge: `${runtimeState.provider === 'agy-cli' ? '*' : ' '} ${
+            runtimeState.connectedProviders['agy-cli'] ? '●' : '○'
+          }`,
+        },
+        {
+          id: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
+          label: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
+          description: 'Google Gemini (OAuth PKCE navegador ou API Key)',
+          badge: `${runtimeState.provider === 'google-oauth' ? '*' : ' '} ${
+            runtimeState.connectedProviders['google-oauth'] ? '●' : '○'
+          }`,
+        },
+        {
           id: `anthropic-api/${DEFAULT_MODELS['anthropic-api']}`,
           label: `anthropic-api/${DEFAULT_MODELS['anthropic-api']}`,
           description: 'Anthropic Messages API (API Key Console)',
@@ -902,14 +918,6 @@ export const App: React.FC<AppProps> = ({
             runtimeState.connectedProviders['openai-api'] ? '●' : '○'
           }`,
         },
-        {
-          id: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
-          label: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
-          description: 'Google Gemini (OAuth 2.0 PKCE ou API Key)',
-          badge: `${runtimeState.provider === 'google-oauth' ? '*' : ' '} ${
-            runtimeState.connectedProviders['google-oauth'] ? '●' : '○'
-          }`,
-        },
       ]
     : [];
 
@@ -921,11 +929,13 @@ export const App: React.FC<AppProps> = ({
             ? 'Conectar via navegador oficial (claude auth)'
             : prov === 'codex-cli'
               ? 'Conectar via navegador/device oficial (codex)'
-              : prov === 'google-oauth'
-                ? 'OAuth PKCE navegador (client_secret.json) ou GEMINI_API_KEY'
-                : prov === 'anthropic-api'
-                  ? 'Configurar ANTHROPIC_API_KEY (Console)'
-                  : 'Configurar OPENAI_API_KEY';
+              : prov === 'agy-cli'
+                ? 'Conectar via Antigravity CLI (sessão agy)'
+                : prov === 'google-oauth'
+                  ? 'Abrir login Google no navegador (OAuth PKCE) ou AIza...'
+                  : prov === 'anthropic-api'
+                    ? 'Configurar ANTHROPIC_API_KEY (Console)'
+                    : 'Configurar OPENAI_API_KEY';
         return {
           id: prov,
           label: prov,
@@ -955,19 +965,45 @@ export const App: React.FC<AppProps> = ({
     });
   }, [bannerMessage, runtime, updateActivePicker]);
 
+  const openGoogleOAuthOrPrompt = useCallback(
+    (targetModelSpec?: string) => {
+      if (!runtime) return;
+      void runtime
+        .hasGoogleOAuthClientConfig()
+        .then(async (hasClient) => {
+          if (!hasClient) {
+            updateActivePicker({ kind: 'auth-secret', provider: 'google-oauth', value: '' });
+            return;
+          }
+          updateActivePicker(null);
+          appendLog('[auth] Abrindo navegador para login Google OAuth...');
+          const res = await runtime.login('google-oauth');
+          appendLog(res.ok ? res.message : `[erro] ${res.message}`);
+          if (res.ok && targetModelSpec) {
+            const updated = await runtime.setModel(targetModelSpec);
+            appendLog(`Provedor/modelo atualizado: ${updated.provider}/${updated.model}`);
+          }
+          syncRuntimeUi();
+        })
+        .catch((err) => appendLog(`[erro] ${formatError(err)}`));
+    },
+    [appendLog, runtime, syncRuntimeUi, updateActivePicker]
+  );
+
   const handleModelSelect = useCallback(
     (opt: PickerOption) => {
       if (!runtime) return;
       const targetProv = opt.id.split('/')[0] as ProviderId;
       const isConn = Boolean(runtime.getState().connectedProviders[targetProv]);
-      if (
-        !isConn &&
-        (targetProv === 'anthropic-api' ||
-          targetProv === 'openai-api' ||
-          targetProv === 'google-oauth')
-      ) {
-        updateActivePicker({ kind: 'auth-secret', provider: targetProv, value: '' });
-        return;
+      if (!isConn) {
+        if (targetProv === 'google-oauth') {
+          openGoogleOAuthOrPrompt(opt.id);
+          return;
+        }
+        if (targetProv === 'anthropic-api' || targetProv === 'openai-api') {
+          updateActivePicker({ kind: 'auth-secret', provider: targetProv, value: '' });
+          return;
+        }
       }
       updateActivePicker(null);
       void runtime
@@ -978,14 +1014,14 @@ export const App: React.FC<AppProps> = ({
         })
         .catch((err) => appendLog(`[erro] ${formatError(err)}`));
     },
-    [appendLog, runtime, syncRuntimeUi, updateActivePicker]
+    [appendLog, openGoogleOAuthOrPrompt, runtime, syncRuntimeUi, updateActivePicker]
   );
 
   const handleAuthSelect = useCallback(
     (opt: PickerOption) => {
       if (!runtime) return;
       const targetProv = opt.id as ProviderId;
-      if (targetProv === 'claude-cli' || targetProv === 'codex-cli') {
+      if (targetProv === 'claude-cli' || targetProv === 'codex-cli' || targetProv === 'agy-cli') {
         updateActivePicker(null);
         appendLog(`[auth] Conectando ${targetProv} via CLI oficial...`);
         void runtime
@@ -997,9 +1033,13 @@ export const App: React.FC<AppProps> = ({
           .catch((err) => appendLog(`[erro] ${formatError(err)}`));
         return;
       }
+      if (targetProv === 'google-oauth') {
+        openGoogleOAuthOrPrompt();
+        return;
+      }
       updateActivePicker({ kind: 'auth-secret', provider: targetProv, value: '' });
     },
-    [appendLog, runtime, syncRuntimeUi, updateActivePicker]
+    [appendLog, openGoogleOAuthOrPrompt, runtime, syncRuntimeUi, updateActivePicker]
   );
 
   const handleAuthSecretSubmit = useCallback(
@@ -1144,7 +1184,7 @@ export const App: React.FC<AppProps> = ({
         {showDisconnectedCallout && (
           <Box borderStyle="single" paddingX={1} marginBottom={1}>
             <Text bold wrap="truncate-end">
-              ○ Nenhum provedor conectado — use /auth ou Ctrl+P
+              ○ Nenhum provedor conectado — Ctrl+P ou /auth (ex: agy-cli, claude-cli, google-oauth)
             </Text>
           </Box>
         )}
@@ -1152,7 +1192,7 @@ export const App: React.FC<AppProps> = ({
           <InteractivePicker
             mode="list"
             title="SELECIONAR PROVEDOR / MODELO"
-            subtitle="Escolha com ↑↓ ou teclas 1-5 e pressione Enter (● conectado · ○ sem credencial)"
+            subtitle="Escolha com ↑↓ ou teclas 1-6 e pressione Enter (● conectado · ○ sem credencial)"
             options={modelPickerOptions}
             selectedIndex={activePicker.selectedIndex}
             maxVisible={isCompact ? 4 : 6}
@@ -1173,12 +1213,12 @@ export const App: React.FC<AppProps> = ({
             mode="text"
             title={
               activePicker.provider === 'google-oauth'
-                ? 'Conectar google-oauth (OAuth Desktop ou API Key)'
+                ? 'Conectar google-oauth (Browser PKCE ou API Key)'
                 : `Digite a chave para ${activePicker.provider}`
             }
             subtitle={
               activePicker.provider === 'google-oauth'
-                ? 'Informe caminho de client_secret.json (ou chave AIza..., ou Enter para env var)'
+                ? 'Cole caminho de client_secret.json (salva p/ 1-clique), chave AIza..., ou use [3] agy-cli'
                 : 'Sua chave será salva apenas em ~/.petcode/auth.json (mascarada na tela)'
             }
             value={activePicker.value}

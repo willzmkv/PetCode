@@ -3,6 +3,7 @@ import type { AgentEvent } from '../src/contracts/events';
 import { AnthropicApiProvider } from '../src/providers/anthropic-api';
 import { ClaudeCliBridge } from '../src/providers/cli-bridge/claude-cli';
 import { CodexCliBridge } from '../src/providers/cli-bridge/codex-cli';
+import { AgyCliBridge } from '../src/providers/cli-bridge/agy-cli';
 import type { CliProcessHandle } from '../src/providers/cli-bridge/types';
 import { GoogleGeminiProvider } from '../src/providers/google-gemini';
 import { OpenAiApiProvider } from '../src/providers/openai-api';
@@ -282,6 +283,93 @@ describe('Official CLI Bridges', () => {
     expect(out.usage?.totalTokens).toBe(370);
     expect(events.some((e) => e.type === 'tool_exec' && e.command === 'bun test')).toBe(true);
     expect(events.some((e) => e.type === 'tool_write' && e.target === 'src/app.ts')).toBe(true);
+    expect(events.some((e) => e.type === 'task_done' && e.success)).toBe(true);
+  });
+
+  it('parses Antigravity agy CLI stream-json events into AgentEvents and preserves conversation_id', async () => {
+    const lines = [
+      JSON.stringify({ event: 'init', conversation_id: 'agy-conv-55' }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'agy-conv-55',
+          step_index: 2,
+          state: 'ACTIVE',
+          step_type: 'tool',
+          tool_name: 'read_file',
+          tool_info: { name: 'read_file', parameters: { Path: 'package.json' } },
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'agy-conv-55',
+          step_index: 2,
+          state: 'DONE',
+          step_type: 'tool',
+          tool_name: 'read_file',
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'agy-conv-55',
+          step_index: 3,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: 'AGY ',
+        },
+      }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          conversation_id: 'agy-conv-55',
+          step_index: 3,
+          state: 'ACTIVE',
+          step_type: 'agent_response',
+          text_delta: 'PRONTO',
+        },
+      }),
+      JSON.stringify({
+        event: 'result',
+        result: {
+          conversation_id: 'agy-conv-55',
+          status: 'SUCCESS',
+          response: 'AGY PRONTO',
+          usage: { input_tokens: 100, output_tokens: 20, total_tokens: 120 },
+        },
+      }),
+    ];
+
+    let capturedArgs: string[] = [];
+    const bridge = new AgyCliBridge(async (_cmd, args) => {
+      capturedArgs = args;
+      return makeMockProc(lines);
+    });
+
+    const events: AgentEvent[] = [];
+    const deltas: string[] = [];
+    const out = await bridge.runTurn({
+      prompt: 'Leia package.json',
+      cwd: '/repo',
+      model: 'gemini-4-neon-high',
+      handlers: {
+        onAgentEvent: (ev) => events.push(ev),
+        onStreamDelta: (c) => deltas.push(c.text),
+        onLog: () => undefined,
+        onApprovalRequired: async () => false,
+      },
+    });
+
+    expect(capturedArgs).toContain('--output-format');
+    expect(capturedArgs).toContain('stream-json');
+    expect(capturedArgs).toContain('--model');
+    expect(capturedArgs).toContain('gemini-4-neon-high');
+    expect(out.sessionId).toBe('agy-conv-55');
+    expect(out.text).toBe('AGY PRONTO');
+    expect(out.usage?.totalTokens).toBe(120);
+    expect(deltas.join('')).toBe('AGY PRONTO');
+    expect(events.some((e) => e.type === 'tool_read' && e.target === 'package.json')).toBe(true);
     expect(events.some((e) => e.type === 'task_done' && e.success)).toBe(true);
   });
 });

@@ -238,6 +238,7 @@ function getConfigSuggestions(
 const PROVIDER_DESCRIPTIONS: Record<(typeof PROVIDER_IDS)[number], string> = {
   'claude-cli': 'Anthropic via navegador oficial (claude auth)',
   'codex-cli': 'OpenAI via navegador/device oficial (codex login)',
+  'agy-cli': 'Antigravity CLI (Gemini / Claude Opus/Sonnet via sessão agy)',
   'google-oauth': 'Google Gemini via OAuth 2.0 PKCE ou API Key',
   'anthropic-api': 'Anthropic Messages API (ANTHROPIC_API_KEY)',
   'openai-api': 'OpenAI API (OPENAI_API_KEY / OAuth)',
@@ -246,6 +247,9 @@ const PROVIDER_DESCRIPTIONS: Record<(typeof PROVIDER_IDS)[number], string> = {
 const MODEL_PRESETS: ReadonlyArray<{ label: string; description: string }> = [
   { label: 'claude-cli', description: 'Claude Code CLI (login navegador)' },
   { label: 'codex-cli', description: 'Codex CLI (login navegador/device)' },
+  { label: 'agy-cli', description: 'Antigravity CLI (modelo padrão da sessão agy)' },
+  { label: 'agy-cli/gemini-4-neon-high', description: 'Gemini via Antigravity CLI (agy)' },
+  { label: 'agy-cli/claude-sonnet-5-5-high', description: 'Claude Sonnet via Antigravity CLI (agy)' },
   {
     label: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
     description: 'Gemini 2.5 Flash via Google OAuth',
@@ -381,7 +385,10 @@ function getAuthSuggestions(
     const q = activeToken.toLowerCase();
     return PROVIDER_IDS.filter((p) => p.includes(q)).map((provider) => {
       const immediate =
-        sub === 'logout' || provider === 'claude-cli' || provider === 'codex-cli';
+        sub === 'logout' ||
+        provider === 'claude-cli' ||
+        provider === 'codex-cli' ||
+        provider === 'agy-cli';
       const badge = formatConnectionBadge(provider, connectedProviders);
       return {
         id: `auth-prov:${sub}:${provider}`,

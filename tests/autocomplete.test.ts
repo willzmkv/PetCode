@@ -222,5 +222,12 @@ describe('autocomplete', () => {
       'codex-cli': false,
     });
     expect(modelConnected[0].description).toContain('[Conectado]');
+
+    const agyAuth = getAutocompleteSuggestions('/auth login agy', SAMPLE_FILES, sampleSkills);
+    expect(agyAuth.map((s) => s.label)).toEqual(['agy-cli']);
+    expect(agyAuth[0].autoSubmitOnEnter).toBe(true);
+
+    const agyModels = getAutocompleteSuggestions('/model agy', SAMPLE_FILES, sampleSkills);
+    expect(agyModels.map((s) => s.label)).toContain('agy-cli');
   });
 });
