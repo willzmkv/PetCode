@@ -112,14 +112,14 @@ function getFileSuggestions(
     const depth = normalized.split('/').length;
 
     let tier = -1;
-    if (q.length === 0) {
+    if (q.length === 0 || lower === q) {
       tier = 0;
     } else if (lower.startsWith(q)) {
-      tier = 0;
-    } else if (base.startsWith(q)) {
       tier = 1;
-    } else if (lower.includes(q)) {
+    } else if (base.startsWith(q)) {
       tier = 2;
+    } else if (lower.includes(q)) {
+      tier = 3;
     }
 
     if (tier !== -1) {

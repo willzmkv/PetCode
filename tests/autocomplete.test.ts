@@ -125,6 +125,13 @@ describe('autocomplete', () => {
     const ranked = getAutocompleteSuggestions('@index', SAMPLE_FILES);
     expect(ranked[0].label).toBe('@src/index.ts');
 
+    // Exact path match ranks ahead of longer extension siblings
+    const exactFile = getAutocompleteSuggestions('/sim read src/demo.ts', [
+      'src/demo.tsx',
+      'src/demo.ts',
+    ]);
+    expect(exactFile.map((s) => s.label)).toEqual(['src/demo.ts', 'src/demo.tsx']);
+
     // Completed token with trailing space closes file suggestions
     expect(getAutocompleteSuggestions('olhar @src/index.ts ', SAMPLE_FILES)).toEqual([]);
 
