@@ -18,7 +18,7 @@ export class CodexCliBridge {
   async runTurn(input: CliBridgeTurnInput): Promise<CliBridgeTurnOutput> {
     const args: string[] = input.sessionId
       ? ['exec', 'resume', input.sessionId, '--json', '--skip-git-repo-check']
-      : ['exec', '--json', '--skip-git-repo-check', '--full-auto', '-C', input.cwd];
+      : ['exec', '--json', '--skip-git-repo-check', '-s', 'workspace-write', '-C', input.cwd];
 
     if (input.model && input.model !== 'default') {
       args.push('-m', input.model);

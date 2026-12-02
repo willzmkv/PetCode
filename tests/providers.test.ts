@@ -258,7 +258,11 @@ describe('Official CLI Bridges', () => {
       }),
     ];
 
-    const bridge = new CodexCliBridge(async () => makeMockProc(lines));
+    let capturedArgs: string[] = [];
+    const bridge = new CodexCliBridge(async (_cmd, args) => {
+      capturedArgs = args;
+      return makeMockProc(lines);
+    });
     const events: AgentEvent[] = [];
     const out = await bridge.runTurn({
       prompt: 'Rode bun test',
@@ -271,6 +275,8 @@ describe('Official CLI Bridges', () => {
       },
     });
 
+    expect(capturedArgs).toContain('-s');
+    expect(capturedArgs).toContain('workspace-write');
     expect(out.sessionId).toBe('codex-thread-9');
     expect(out.text).toBe('Testes passando.');
     expect(out.usage?.totalTokens).toBe(370);
