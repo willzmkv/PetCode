@@ -1,8 +1,13 @@
+import { readdir } from 'node:fs/promises';
+import { join, relative } from 'node:path';
 import { Box, Text, useApp, useStdout } from 'ink';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { AgentRuntime } from '../agent/runtime';
+import { maskSecret } from '../auth/auth-store';
 import type { PetSnapshot } from '../contracts/events';
 import type { CareActionResult, PetEngine } from '../pet-engine/pet-engine';
 import { runSimCommand } from '../simulator/agent-simulator';
+import type { SkillEntry } from '../skills/types';
 import { parseCommandInput } from './command-parser';
 import { CommandInput } from './components/CommandInput';
 import { EventStream, type LogEntry } from './components/EventStream';
@@ -12,7 +17,7 @@ import { TopDock } from './components/TopDock';
 import { scanWorkspaceFiles } from './file-index';
 import { clampPercent, getLayoutMode } from './layout';
 
-const WELCOME_LOG =
+const WELCOME_LOG_OFFLINE =
   'PetCode iniciado (Subprojeto 1 — Simulador local). Digite /help para comandos.';
 
 const DEFAULT_PROMPT_DONE_DELAY_MS = 1500;
@@ -21,6 +26,7 @@ const FALLBACK_COLUMNS = 80;
 
 export interface AppProps {
   engine: PetEngine;
+  runtime?: AgentRuntime;
   initialColumns?: number;
   initialLogs?: string[];
   workspaceFiles?: readonly string[];
@@ -29,13 +35,34 @@ export interface AppProps {
   onQuit?: () => void;
 }
 
+interface PendingApprovalState {
+  command: string;
+  reasons: string[];
+  resolve: (approved: boolean) => void;
+}
+
 function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+async function listHandoffRelativeFiles(storageRootDir: string): Promise<string[]> {
+  const dir = join(storageRootDir, 'handoffs');
+  try {
+    const names = await readdir(dir);
+    return names
+      .filter((n) => n.toLowerCase().endsWith('.md'))
+      .sort()
+      .reverse()
+      .map((n) => relative(process.cwd(), join(dir, n)).replace(/\\/g, '/'));
+  } catch {
+    return [];
+  }
 }
 
 /** Root Ink TUI application implementing responsive Layout A and engine lifecycle wiring. */
 export const App: React.FC<AppProps> = ({
   engine,
+  runtime,
   initialColumns,
   initialLogs,
   workspaceFiles,
@@ -50,22 +77,58 @@ export const App: React.FC<AppProps> = ({
   );
   const [snapshot, setSnapshot] = useState<PetSnapshot>(() => engine.getSnapshot());
   const [scannedFiles, setScannedFiles] = useState<string[]>([]);
+  const [handoffFiles, setHandoffFiles] = useState<string[]>([]);
+  const [runtimeState, setRuntimeState] = useState(() => runtime?.getState());
+  const [skillsList, setSkillsList] = useState<readonly SkillEntry[]>(
+    () => runtime?.skills.listAll() ?? []
+  );
+  const [pendingApproval, setPendingApproval] = useState<{
+    command: string;
+    reasons: string[];
+  } | null>(null);
+
+  const welcomeMessage = runtime
+    ? `PetCode iniciado (${runtime.getState().provider} · ${runtime.getState().model} · ${runtime.getState().enabledSkillsCount} skills). Digite /help ou um prompt.`
+    : WELCOME_LOG_OFFLINE;
+
   const nextLogIdRef = useRef((initialLogs?.length ?? 0) + 2);
   const [logs, setLogs] = useState<LogEntry[]>(() =>
-    [WELCOME_LOG, ...(initialLogs ?? [])].map((text, idx) => ({ id: idx + 1, text }))
+    [welcomeMessage, ...(initialLogs ?? [])].map((text, idx) => ({ id: idx + 1, text }))
   );
 
   const isMountedRef = useRef(true);
   const isQuittingRef = useRef(false);
   const simAbortRef = useRef<AbortController | null>(null);
+  const agentAbortRef = useRef<AbortController | null>(null);
+  const agentRunPromiseRef = useRef<Promise<void> | null>(null);
+  const pendingApprovalRef = useRef<PendingApprovalState | null>(null);
   const promptTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const submitQueueRef = useRef<Promise<void>>(Promise.resolve());
 
   const appendLog = useCallback((text: string) => {
-    if (!isMountedRef.current) return;
-    const entry: LogEntry = { id: nextLogIdRef.current++, text };
-    setLogs((prev) => [...prev.slice(-100), entry]);
+    if (!isMountedRef.current) return -1;
+    const id = nextLogIdRef.current++;
+    setLogs((prev) => [...prev.slice(-100), { id, text }]);
+    return id;
   }, []);
+
+  const updateLogEntry = useCallback((id: number, text: string) => {
+    if (!isMountedRef.current || id < 0) return;
+    setLogs((prev) => prev.map((entry) => (entry.id === id ? { ...entry, text } : entry)));
+  }, []);
+
+  const syncRuntimeUi = useCallback(() => {
+    if (!runtime || !isMountedRef.current) return;
+    setRuntimeState(runtime.getState());
+    setSkillsList([...runtime.skills.listAll()]);
+  }, [runtime]);
+
+  const refreshHandoffFiles = useCallback(async () => {
+    const files = await listHandoffRelativeFiles(engine.getStorageRootDir());
+    if (isMountedRef.current) {
+      setHandoffFiles(files);
+    }
+  }, [engine]);
 
   const clearPromptTimers = useCallback(() => {
     for (const timer of promptTimersRef.current) {
@@ -78,6 +141,19 @@ export const App: React.FC<AppProps> = ({
     if (simAbortRef.current) {
       simAbortRef.current.abort();
       simAbortRef.current = null;
+    }
+  }, []);
+
+  const abortActiveAgent = useCallback(() => {
+    if (pendingApprovalRef.current) {
+      const pending = pendingApprovalRef.current;
+      pendingApprovalRef.current = null;
+      if (isMountedRef.current) setPendingApproval(null);
+      pending.resolve(false);
+    }
+    if (agentAbortRef.current) {
+      agentAbortRef.current.abort();
+      agentAbortRef.current = null;
     }
   }, []);
 
@@ -108,6 +184,8 @@ export const App: React.FC<AppProps> = ({
       }
     });
     setSnapshot(engine.getSnapshot());
+    void refreshHandoffFiles();
+    syncRuntimeUi();
 
     const unsubWarnings = subscribeWarnings?.((message) => {
       appendLog(`[aviso] ${message}`);
@@ -124,9 +202,20 @@ export const App: React.FC<AppProps> = ({
       unsubEngine();
       unsubWarnings?.();
       abortActiveSim();
+      abortActiveAgent();
       clearPromptTimers();
     };
-  }, [abortActiveSim, appendLog, clearPromptTimers, engine, stdout, subscribeWarnings]);
+  }, [
+    abortActiveAgent,
+    abortActiveSim,
+    appendLog,
+    clearPromptTimers,
+    engine,
+    refreshHandoffFiles,
+    stdout,
+    subscribeWarnings,
+    syncRuntimeUi,
+  ]);
 
   useEffect(() => {
     if (workspaceFiles !== undefined) return;
@@ -145,9 +234,11 @@ export const App: React.FC<AppProps> = ({
     if (isQuittingRef.current) return;
     isQuittingRef.current = true;
     abortActiveSim();
+    abortActiveAgent();
     clearPromptTimers();
 
     await submitQueueRef.current.catch(() => undefined);
+    await agentRunPromiseRef.current?.catch(() => undefined);
 
     try {
       await engine.flush();
@@ -157,25 +248,168 @@ export const App: React.FC<AppProps> = ({
         exit();
       }
     }
-  }, [abortActiveSim, clearPromptTimers, engine, exit, onQuit]);
+  }, [abortActiveAgent, abortActiveSim, clearPromptTimers, engine, exit, onQuit]);
+
+  const launchAgentTurn = useCallback(
+    (promptText: string, explicitSkill?: string) => {
+      if (!runtime) return;
+      abortActiveSim();
+      abortActiveAgent();
+      clearPromptTimers();
+
+      const controller = new AbortController();
+      agentAbortRef.current = controller;
+
+      let activeLineId: number | null = null;
+      let activeLineText = '';
+      let startedText = false;
+
+      const handleTextDelta = (delta: string) => {
+        if (controller.signal.aborted || !isMountedRef.current || !delta) return;
+        const normalized = delta.replace(/\r\n/g, '\n');
+        const segments = normalized.split('\n');
+
+        for (let i = 0; i < segments.length; i += 1) {
+          const piece = segments[i];
+          if (i === 0) {
+            if (!startedText) {
+              startedText = true;
+              activeLineText = `PetCode: ${piece}`;
+              activeLineId = appendLog(activeLineText);
+            } else {
+              activeLineText += piece;
+              if (activeLineId !== null) {
+                updateLogEntry(activeLineId, activeLineText);
+              }
+            }
+          } else {
+            activeLineText = piece;
+            activeLineId = appendLog(activeLineText);
+          }
+        }
+      };
+
+      const runPromise = runtime
+        .runTurn(
+          promptText,
+          {
+            onAgentEvent: (ev) => {
+              if (!controller.signal.aborted && isMountedRef.current) {
+                engine.dispatchAgentEvent(ev);
+              }
+            },
+            onStreamDelta: (chunk) => {
+              if (chunk.kind === 'text') {
+                handleTextDelta(chunk.text);
+              }
+            },
+            onLog: (line) => {
+              if (!controller.signal.aborted && isMountedRef.current) {
+                appendLog(line);
+              }
+            },
+            onApprovalRequired: (req) =>
+              new Promise<boolean>((resolve) => {
+                if (controller.signal.aborted || !isMountedRef.current) {
+                  resolve(false);
+                  return;
+                }
+                const state: PendingApprovalState = {
+                  command: req.command,
+                  reasons: req.reasons,
+                  resolve,
+                };
+                pendingApprovalRef.current = state;
+                setPendingApproval({ command: req.command, reasons: req.reasons });
+              }),
+          },
+          controller.signal,
+          explicitSkill
+        )
+        .then((turnResult) => {
+          if (controller.signal.aborted || !isMountedRef.current) return;
+          if (turnResult.text && !startedText) {
+            for (const line of turnResult.text.split(/\r?\n/)) {
+              appendLog(line.startsWith('PetCode:') ? line : `PetCode: ${line}`);
+            }
+          }
+          syncRuntimeUi();
+        })
+        .catch((err) => {
+          if (!controller.signal.aborted && isMountedRef.current) {
+            appendLog(`[erro] ${formatError(err)}`);
+          }
+        })
+        .finally(() => {
+          if (agentAbortRef.current === controller) {
+            agentAbortRef.current = null;
+          }
+          if (agentRunPromiseRef.current === runPromise) {
+            agentRunPromiseRef.current = null;
+          }
+        });
+
+      agentRunPromiseRef.current = runPromise;
+    },
+    [
+      abortActiveAgent,
+      abortActiveSim,
+      appendLog,
+      clearPromptTimers,
+      engine,
+      runtime,
+      syncRuntimeUi,
+      updateLogEntry,
+    ]
+  );
 
   const processCommand = useCallback(
     async (raw: string) => {
       if (!isMountedRef.current) return;
+
+      if (pendingApprovalRef.current) {
+        const pending = pendingApprovalRef.current;
+        const ans = raw.trim().toLowerCase();
+        if (ans === '' || ans === 's' || ans === 'sim' || ans === 'y' || ans === 'yes') {
+          pendingApprovalRef.current = null;
+          setPendingApproval(null);
+          appendLog(`[aprovado] ${pending.command}`);
+          pending.resolve(true);
+          return;
+        }
+        if (ans === 'n' || ans === 'nao' || ans === 'não' || ans === 'no') {
+          pendingApprovalRef.current = null;
+          setPendingApproval(null);
+          appendLog(`[negado] ${pending.command}`);
+          pending.resolve(false);
+          return;
+        }
+        appendLog(`[aviso] Responda [S/n] para confirmar: ${pending.command}`);
+        return;
+      }
 
       const currentSnap = engine.getSnapshot();
       if (currentSnap.pendingExhaustionPrompt) {
         const ans = raw.trim().toLowerCase();
         if (ans === '' || ans === 's' || ans === 'sim' || ans === 'y') {
           abortActiveSim();
+          abortActiveAgent();
           clearPromptTimers();
           try {
+            const agentSummary = runtime
+              ? await runtime.prepareHandoffSummary(
+                  currentSnap.pendingExhaustionPrompt.reason,
+                  engine.getSessionTelemetry()
+                )
+              : undefined;
             const res = await engine.dispatchCareAction({
               type: 'confirm_handoff',
               accepted: true,
+              ...(agentSummary ? { agentSummary } : {}),
             });
             if (!isMountedRef.current) return;
             logCareResult(res, 'Relatório .md gerado!');
+            void refreshHandoffFiles();
           } catch (err) {
             if (!isMountedRef.current) return;
             appendLog(`[erro] ${formatError(err)}`);
@@ -214,19 +448,22 @@ export const App: React.FC<AppProps> = ({
             return;
           }
           if (parsed.command === 'help') {
+            appendLog('Agente: digite qualquer prompt ou $skill | /auth /model /skills /skill /compact /resume /abort');
             appendLog('Cuidado: /feed [ctx|@arq] /water /bath /play /pet /sleep /wake /heal');
             appendLog(
-              'Config: /switch-pet <snoopy|coelho|cachorro|gato|galinha> | /config workHours=8 workMinutes=480 tokenBudget=200000 exhaustionPct=85 autonomySeconds=10'
+              'Config: /switch-pet <espécie> | /config workHours=8 tokenBudget=200000 exhaustionPct=85'
             );
             appendLog(
-              'Sistema: /status /help /quit /exit | Simulador: /sim <thinking|idea|read|write|exec|error|done|tokens 85|energy 0|workflow>'
+              'Simulador: /sim <thinking|idea|read|write|exec|error|done|tokens 85|energy 0|workflow>'
             );
             return;
           }
           if (parsed.command === 'status') {
             const freshSnap = engine.getSnapshot();
+            const rt = runtime?.getState();
+            const rtPart = rt ? ` | ${rt.provider}/${rt.model} (${rt.enabledSkillsCount} skills)` : '';
             appendLog(
-              `${freshSnap.petName}: ${freshSnap.stateLabel} | Energia ${clampPercent(freshSnap.needs.energy)}% | Tokens ${clampPercent(freshSnap.tokens.percentUsed)}%`
+              `${freshSnap.petName}: ${freshSnap.stateLabel} | Energia ${clampPercent(freshSnap.needs.energy)}% | Tokens ${clampPercent(freshSnap.tokens.percentUsed)}%${rtPart}`
             );
             return;
           }
@@ -235,6 +472,7 @@ export const App: React.FC<AppProps> = ({
         case 'care':
           if (parsed.action.type === 'sleep' || parsed.action.type === 'wake') {
             abortActiveSim();
+            abortActiveAgent();
           }
           if (parsed.action.type !== 'switch_pet' && parsed.action.type !== 'update_config') {
             clearPromptTimers();
@@ -243,11 +481,185 @@ export const App: React.FC<AppProps> = ({
             const res = await engine.dispatchCareAction(parsed.action);
             if (!isMountedRef.current) return;
             logCareResult(res, `Ação aplicada: ${parsed.action.type}`);
+            if (parsed.action.type === 'bath' && runtime) {
+              const comp = await runtime.compactHistory();
+              if (isMountedRef.current && comp.compacted) {
+                appendLog(
+                  `[compact] Histórico compactado (${comp.beforeCount} -> ${comp.afterCount} msgs · ${comp.usedLlm ? 'LLM' : 'local'})`
+                );
+                syncRuntimeUi();
+              }
+            }
           } catch (err) {
             if (!isMountedRef.current) return;
             appendLog(`[erro] ${formatError(err)}`);
           }
           return;
+
+        case 'compact': {
+          abortActiveSim();
+          clearPromptTimers();
+          try {
+            const res = await engine.dispatchCareAction({ type: 'bath' });
+            if (!isMountedRef.current) return;
+            logCareResult(res, 'Banho aplicado (+higiene 100%).');
+            if (runtime) {
+              const comp = await runtime.compactHistory();
+              if (!isMountedRef.current) return;
+              appendLog(
+                comp.compacted
+                  ? `[compact] ${comp.beforeCount} -> ${comp.afterCount} msgs (${comp.usedLlm ? 'LLM' : 'local'})`
+                  : `[compact] ${comp.summaryText}`
+              );
+              syncRuntimeUi();
+            }
+          } catch (err) {
+            if (!isMountedRef.current) return;
+            appendLog(`[erro] ${formatError(err)}`);
+          }
+          return;
+        }
+
+        case 'abort':
+          abortActiveSim();
+          abortActiveAgent();
+          clearPromptTimers();
+          appendLog('[abort] Execução interrompida.');
+          return;
+
+        case 'auth': {
+          if (!runtime) {
+            appendLog('[aviso] Runtime agêntico não inicializado.');
+            return;
+          }
+          if (parsed.subcommand === 'login' && parsed.credential) {
+            appendLog(`> /auth login ${parsed.provider} ${maskSecret(parsed.credential)}`);
+          }
+          try {
+            if (parsed.subcommand === 'status') {
+              const report = await runtime.getAuthStatusReport();
+              for (const item of report) {
+                const mark = item.active ? '*' : item.configured ? '+' : '-';
+                appendLog(`[${mark}] ${item.provider} (${item.method}): ${item.detail}`);
+              }
+            } else if (parsed.subcommand === 'login') {
+              const res = await runtime.login(parsed.provider ?? '', parsed.credential);
+              appendLog(res.ok ? res.message : `[erro] ${res.message}`);
+            } else {
+              const res = await runtime.logout(parsed.provider ?? '');
+              appendLog(res.ok ? res.message : `[erro] ${res.message}`);
+            }
+            syncRuntimeUi();
+          } catch (err) {
+            appendLog(`[erro] ${formatError(err)}`);
+          }
+          return;
+        }
+
+        case 'model': {
+          if (!runtime) {
+            appendLog('[aviso] Runtime agêntico não inicializado.');
+            return;
+          }
+          try {
+            if (!parsed.spec) {
+              const st = runtime.getState();
+              appendLog(`Modelo ativo: ${st.provider}/${st.model}`);
+              appendLog(
+                'Opções: /model claude-cli | codex-cli | google-oauth/gemini-2.5-flash | anthropic-api/claude-sonnet-4-20250514 | openai-api/gpt-4o'
+              );
+              return;
+            }
+            const updated = await runtime.setModel(parsed.spec);
+            appendLog(`Provedor/modelo atualizado: ${updated.provider}/${updated.model}`);
+            syncRuntimeUi();
+          } catch (err) {
+            appendLog(`[erro] ${formatError(err)}`);
+          }
+          return;
+        }
+
+        case 'skills': {
+          if (!runtime) {
+            appendLog('[aviso] Runtime agêntico não inicializado.');
+            return;
+          }
+          try {
+            if (parsed.subcommand === 'reload') {
+              const all = await runtime.reloadSkills();
+              appendLog(`[skills] Recarregadas: ${all.length} skills encontradas.`);
+            } else if (parsed.subcommand === 'add' && parsed.arg) {
+              const added = await runtime.addSkill(parsed.arg);
+              appendLog(`[skills] Adicionada: ${added.slug} (${added.filePath})`);
+            } else if (
+              (parsed.subcommand === 'enable' || parsed.subcommand === 'disable') &&
+              parsed.arg
+            ) {
+              const res = await runtime.setSkillEnabled(
+                parsed.arg,
+                parsed.subcommand === 'enable'
+              );
+              appendLog(res.ok ? `[skills] ${res.message}` : `[erro] ${res.message}`);
+            } else {
+              const q = parsed.arg?.toLowerCase() ?? '';
+              const filtered = runtime.skills
+                .listAll()
+                .filter(
+                  (s) =>
+                    !q ||
+                    s.slug.includes(q) ||
+                    s.name.toLowerCase().includes(q) ||
+                    s.description.toLowerCase().includes(q)
+                );
+              appendLog(
+                `[skills] ${filtered.length} encontrada(s) (${runtime.skills.listEnabled().length} ativas):`
+              );
+              for (const s of filtered.slice(0, 12)) {
+                appendLog(
+                  `  ${s.disabled ? '[off]' : '$' + s.slug} (${s.sourceLabel}) — ${s.description.slice(0, 65)}`
+                );
+              }
+              if (filtered.length > 12) {
+                appendLog(`  ... (+${filtered.length - 12} skills; use /skills list <filtro>)`);
+              }
+            }
+            syncRuntimeUi();
+          } catch (err) {
+            appendLog(`[erro] ${formatError(err)}`);
+          }
+          return;
+        }
+
+        case 'skill': {
+          if (!runtime) {
+            appendLog('[aviso] Runtime agêntico não inicializado.');
+            return;
+          }
+          const promptBody =
+            parsed.prompt ?? `Siga rigorosamente as instruções da skill $${parsed.name}.`;
+          appendLog(`> /skill ${parsed.name}${parsed.prompt ? ` ${parsed.prompt}` : ''}`);
+          launchAgentTurn(promptBody, parsed.name);
+          return;
+        }
+
+        case 'resume': {
+          if (!runtime) {
+            appendLog('[aviso] Runtime agêntico não inicializado.');
+            return;
+          }
+          try {
+            const resumed = await runtime.resumeFromHandoff(
+              parsed.filePath,
+              engine.getStorageRootDir()
+            );
+            await engine.dispatchCareAction({ type: 'wake' });
+            appendLog(`Sessão retomada: ${resumed.goal} (${resumed.touchedFiles.length} arquivos)`);
+            syncRuntimeUi();
+          } catch (err) {
+            appendLog(`[erro] ${formatError(err)}`);
+          }
+          return;
+        }
 
         case 'prompt': {
           abortActiveSim();
@@ -258,6 +670,12 @@ export const App: React.FC<AppProps> = ({
             attachedFiles: parsed.attachedFiles,
           });
           appendLog(`> ${parsed.text}`);
+
+          if (runtime) {
+            launchAgentTurn(parsed.text);
+            return;
+          }
+
           engine.dispatchAgentEvent({ type: 'thinking_start', detail: parsed.text });
           if (!isQuittingRef.current) {
             const timerId = setTimeout(() => {
@@ -323,13 +741,18 @@ export const App: React.FC<AppProps> = ({
       }
     },
     [
+      abortActiveAgent,
       abortActiveSim,
       appendLog,
       clearPromptTimers,
       engine,
+      launchAgentTurn,
       logCareResult,
       promptDoneDelayMs,
       quitApp,
+      refreshHandoffFiles,
+      runtime,
+      syncRuntimeUi,
     ]
   );
 
@@ -343,14 +766,18 @@ export const App: React.FC<AppProps> = ({
         return;
       }
 
-      if (quickParsed.kind === 'sim') {
+      if (quickParsed.kind === 'abort') {
+        abortActiveAgent();
+        abortActiveSim();
+        clearPromptTimers();
+      } else if (quickParsed.kind === 'sim') {
         abortActiveSim();
       }
 
       const run = () => processCommand(raw);
       submitQueueRef.current = submitQueueRef.current.then(run, run);
     },
-    [abortActiveSim, processCommand, quitApp]
+    [abortActiveAgent, abortActiveSim, clearPromptTimers, processCommand, quitApp]
   );
 
   const handleInputEnd = useCallback(() => {
@@ -361,6 +788,14 @@ export const App: React.FC<AppProps> = ({
   const isCompact = mode === 'compact';
   const isSidebar = mode === 'sidebar';
   const isTopdock = mode === 'topdock';
+
+  const activeFiles = [...(workspaceFiles ?? scannedFiles), ...handoffFiles];
+  const bannerMessage = pendingApproval
+    ? `Comando destrutivo: ${pendingApproval.command}`
+    : snapshot.pendingExhaustionPrompt?.message;
+  const headerTitle = runtimeState
+    ? `PETCODE AGENT · ${runtimeState.provider} (${runtimeState.model}) · ${runtimeState.enabledSkillsCount} skills`
+    : 'PETCODE AGENT (MODO OFFLINE)';
 
   return (
     <Box flexDirection={isSidebar ? 'row' : 'column'} padding={isCompact ? 1 : 0}>
@@ -378,18 +813,33 @@ export const App: React.FC<AppProps> = ({
       <Box flexDirection="column" flexGrow={isSidebar ? 1 : 0} marginLeft={isSidebar ? 1 : 0}>
         {isSidebar && (
           <Box borderStyle="single" paddingX={1}>
-            <Text bold>PETCODE AGENT (SUBPROJETO 1 — SANDBOX)</Text>
+            <Text bold wrap="truncate-end">
+              {headerTitle}
+            </Text>
           </Box>
         )}
         {!isCompact && <EventStream logs={logs} />}
-        {snapshot.pendingExhaustionPrompt && (
-          <ExhaustionBanner message={snapshot.pendingExhaustionPrompt.message} />
-        )}
+        {bannerMessage && <ExhaustionBanner message={bannerMessage} />}
         <CommandInput
           onSubmit={handleSubmit}
           onInputEnd={handleInputEnd}
-          workspaceFiles={workspaceFiles ?? scannedFiles}
-          suggestionsEnabled={!snapshot.pendingExhaustionPrompt}
+          onEscapeWhenIdle={() => {
+            if (pendingApprovalRef.current) {
+              const p = pendingApprovalRef.current;
+              pendingApprovalRef.current = null;
+              setPendingApproval(null);
+              appendLog(`[negado] ${p.command}`);
+              p.resolve(false);
+              return;
+            }
+            if (agentAbortRef.current) {
+              abortActiveAgent();
+              appendLog('[abort] Turno cancelado via Esc.');
+            }
+          }}
+          workspaceFiles={activeFiles}
+          skills={skillsList}
+          suggestionsEnabled={!bannerMessage}
           maxVisibleSuggestions={isCompact ? 3 : 6}
           showDescriptions={!isCompact}
         />

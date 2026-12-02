@@ -9,6 +9,22 @@ export type ParsedCommand =
   | { kind: 'care'; action: CareAction }
   | { kind: 'sim'; subcommand: string; args: string[] }
   | { kind: 'meta'; command: 'help' | 'quit' | 'status' }
+  | {
+      kind: 'auth';
+      subcommand: 'status' | 'login' | 'logout';
+      provider?: string;
+      credential?: string;
+    }
+  | { kind: 'model'; spec?: string }
+  | {
+      kind: 'skills';
+      subcommand: 'list' | 'add' | 'enable' | 'disable' | 'reload';
+      arg?: string;
+    }
+  | { kind: 'skill'; name: string; prompt?: string }
+  | { kind: 'compact' }
+  | { kind: 'resume'; filePath?: string }
+  | { kind: 'abort' }
   | { kind: 'error'; message: string }
   | { kind: 'prompt'; text: string; charCount: number; attachedFiles: number };
 
@@ -126,6 +142,13 @@ export const COMMAND_SPECS: readonly CommandSpec[] = [
   { name: '/heal', takesArgs: false, description: 'Medicar pet (+saúde)' },
   { name: '/switch-pet', takesArgs: true, description: 'Trocar espécie do pet', sampleArg: 'snoopy' },
   { name: '/config', takesArgs: true, description: 'Ajustar turno, tokens e autonomia', sampleArg: 'workHours=8' },
+  { name: '/auth', takesArgs: false, description: 'Login oficial OAuth/CLI e status' },
+  { name: '/model', takesArgs: false, description: 'Alternar provedor/modelo ativo' },
+  { name: '/skills', takesArgs: false, description: 'Listar ou gerenciar skills (add/enable/disable)' },
+  { name: '/skill', takesArgs: true, description: 'Executar tarefa com uma skill', sampleArg: 'brainstorming' },
+  { name: '/compact', takesArgs: false, description: 'Dar banho e compactar histórico via LLM' },
+  { name: '/resume', takesArgs: false, description: 'Retomar sessão salva (.md)' },
+  { name: '/abort', takesArgs: false, description: 'Cancelar execução atual do agente' },
   { name: '/sim', takesArgs: true, description: 'Simular eventos de agente', sampleArg: 'thinking' },
   { name: '/status', takesArgs: false, description: 'Exibir resumo atual do pet' },
   { name: '/help', takesArgs: false, description: 'Listar comandos disponíveis' },
@@ -372,6 +395,115 @@ export function parseCommandInput(raw: string): ParsedCommand {
         return { kind: 'error', message: SIM_USAGE };
       }
       return { kind: 'sim', subcommand: sub, args: tokenized.tokens.slice(1) };
+    }
+    case '/auth': {
+      const tokenized = tokenizeArgs(rawBody);
+      if (!tokenized.ok) {
+        return { kind: 'error', message: tokenized.error };
+      }
+      const sub = (tokenized.tokens[0] ?? 'status').toLowerCase();
+      if (sub === 'status') {
+        if (tokenized.tokens.length > 1) {
+          return { kind: 'error', message: 'Use: /auth status' };
+        }
+        return { kind: 'auth', subcommand: 'status' };
+      }
+      if (sub === 'login') {
+        const provider = tokenized.tokens[1];
+        if (!provider) {
+          return { kind: 'error', message: 'Use: /auth login <provedor> [credencial-ou-json]' };
+        }
+        const cred = tokenized.tokens.slice(2).join(' ').trim();
+        return {
+          kind: 'auth',
+          subcommand: 'login',
+          provider,
+          ...(cred ? { credential: cred } : {}),
+        };
+      }
+      if (sub === 'logout') {
+        const provider = tokenized.tokens[1];
+        if (!provider || tokenized.tokens.length > 2) {
+          return { kind: 'error', message: 'Use: /auth logout <provedor>' };
+        }
+        return { kind: 'auth', subcommand: 'logout', provider };
+      }
+      return {
+        kind: 'error',
+        message: 'Use: /auth [status | login <provedor> [credencial] | logout <provedor>]',
+      };
+    }
+    case '/model': {
+      return rawBody ? { kind: 'model', spec: rawBody } : { kind: 'model' };
+    }
+    case '/skills': {
+      const tokenized = tokenizeArgs(rawBody);
+      if (!tokenized.ok) {
+        return { kind: 'error', message: tokenized.error };
+      }
+      const sub = (tokenized.tokens[0] ?? 'list').toLowerCase();
+      if (sub === 'list') {
+        const filter = tokenized.tokens.slice(1).join(' ').trim();
+        return { kind: 'skills', subcommand: 'list', ...(filter ? { arg: filter } : {}) };
+      }
+      if (sub === 'reload') {
+        if (tokenized.tokens.length > 1) {
+          return { kind: 'error', message: 'Use: /skills reload' };
+        }
+        return { kind: 'skills', subcommand: 'reload' };
+      }
+      if (sub === 'add' || sub === 'enable' || sub === 'disable') {
+        const arg = tokenized.tokens.slice(1).join(' ').trim();
+        if (!arg) {
+          return { kind: 'error', message: `Use: /skills ${sub} <nome-ou-caminho>` };
+        }
+        return { kind: 'skills', subcommand: sub, arg };
+      }
+      return {
+        kind: 'error',
+        message: 'Use: /skills [list [filtro] | add <caminho> | enable <nome> | disable <nome> | reload]',
+      };
+    }
+    case '/skill': {
+      if (!rawBody) {
+        return { kind: 'error', message: 'Use: /skill <nome> [prompt]' };
+      }
+      const firstWs = rawBody.search(/\s/);
+      const name = (firstWs === -1 ? rawBody : rawBody.slice(0, firstWs)).replace(/^\$/, '');
+      const prompt = firstWs === -1 ? '' : rawBody.slice(firstWs).trim();
+      if (!name) {
+        return { kind: 'error', message: 'Use: /skill <nome> [prompt]' };
+      }
+      return {
+        kind: 'skill',
+        name,
+        ...(prompt ? { prompt } : {}),
+      };
+    }
+    case '/compact': {
+      if (rawBody.length > 0) {
+        return { kind: 'error', message: 'O comando /compact não aceita argumentos.' };
+      }
+      return { kind: 'compact' };
+    }
+    case '/abort': {
+      if (rawBody.length > 0) {
+        return { kind: 'error', message: 'O comando /abort não aceita argumentos.' };
+      }
+      return { kind: 'abort' };
+    }
+    case '/resume': {
+      if (!rawBody) {
+        return { kind: 'resume' };
+      }
+      const tokenized = tokenizeArgs(rawBody);
+      if (!tokenized.ok) {
+        return { kind: 'error', message: tokenized.error };
+      }
+      if (tokenized.tokens.length > 1) {
+        return { kind: 'error', message: 'Use: /resume [caminho/do/handoff.md]' };
+      }
+      return { kind: 'resume', filePath: tokenized.tokens[0] };
     }
     default:
       return { kind: 'error', message: `Comando desconhecido: ${head}. Digite /help.` };

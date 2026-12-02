@@ -1,8 +1,10 @@
+import { DEFAULT_MODELS, PROVIDER_IDS } from '../auth/types';
 import { PET_SPECIES } from '../contracts/pet';
 import { SIM_SUBCOMMANDS } from '../simulator/agent-simulator';
+import type { SkillEntry } from '../skills/types';
 import { COMMAND_SPECS, CONFIG_FIELD_SPECS } from './command-parser';
 
-export type AutocompleteCategory = 'command' | 'arg' | 'config' | 'file';
+export type AutocompleteCategory = 'command' | 'arg' | 'config' | 'file' | 'skill';
 
 export interface AutocompleteSuggestion {
   id: string;
@@ -233,13 +235,196 @@ function getConfigSuggestions(
   }));
 }
 
+const PROVIDER_DESCRIPTIONS: Record<(typeof PROVIDER_IDS)[number], string> = {
+  'claude-cli': 'Anthropic via navegador oficial (claude auth)',
+  'codex-cli': 'OpenAI via navegador/device oficial (codex login)',
+  'google-oauth': 'Google Gemini via OAuth 2.0 PKCE ou API Key',
+  'anthropic-api': 'Anthropic Messages API (ANTHROPIC_API_KEY)',
+  'openai-api': 'OpenAI API (OPENAI_API_KEY / OAuth)',
+};
+
+const MODEL_PRESETS: ReadonlyArray<{ label: string; description: string }> = [
+  { label: 'claude-cli', description: 'Claude Code CLI (login navegador)' },
+  { label: 'codex-cli', description: 'Codex CLI (login navegador/device)' },
+  {
+    label: `google-oauth/${DEFAULT_MODELS['google-oauth']}`,
+    description: 'Gemini 2.5 Flash via Google OAuth',
+  },
+  {
+    label: `anthropic-api/${DEFAULT_MODELS['anthropic-api']}`,
+    description: 'Claude Sonnet via API Key',
+  },
+  {
+    label: `openai-api/${DEFAULT_MODELS['openai-api']}`,
+    description: 'GPT-4o via OpenAI API',
+  },
+];
+
+const SKILLS_SUBCOMMANDS: ReadonlyArray<{
+  name: string;
+  takesArgs: boolean;
+  description: string;
+}> = [
+  { name: 'list', takesArgs: false, description: 'Listar skills descobertas' },
+  { name: 'add', takesArgs: true, description: 'Instalar skill local (.md ou pasta)' },
+  { name: 'enable', takesArgs: true, description: 'Reabilitar uma skill desativada' },
+  { name: 'disable', takesArgs: true, description: 'Desabilitar uma skill' },
+  { name: 'reload', takesArgs: false, description: 'Reescanear pastas de skills' },
+];
+
+function getSkillSuggestions(
+  rawQuery: string,
+  skills: readonly SkillEntry[],
+  mode: 'dollar' | 'command_arg' | 'enable' | 'disable'
+): AutocompleteSuggestion[] {
+  const q = rawQuery.toLowerCase();
+  const pool =
+    mode === 'enable'
+      ? skills.filter((s) => s.disabled)
+      : mode === 'disable' || mode === 'dollar' || mode === 'command_arg'
+        ? skills.filter((s) => !s.disabled)
+        : skills;
+
+  const prefix: SkillEntry[] = [];
+  const sub: SkillEntry[] = [];
+  for (const s of pool) {
+    const slugLower = s.slug.toLowerCase();
+    const nameLower = s.name.toLowerCase();
+    if (slugLower.startsWith(q) || nameLower.startsWith(q)) {
+      prefix.push(s);
+    } else if (
+      q.length === 0 ||
+      slugLower.includes(q) ||
+      nameLower.includes(q) ||
+      s.description.toLowerCase().includes(q)
+    ) {
+      sub.push(s);
+    }
+  }
+
+  return [...prefix, ...sub].slice(0, MAX_FILE_SUGGESTIONS).map((s) => {
+    const label = mode === 'dollar' ? `$${s.slug}` : s.slug;
+    const insertText =
+      mode === 'dollar' || mode === 'command_arg' ? `${label} ` : s.slug;
+    return {
+      id: `skill:${mode}:${s.slug}`,
+      label,
+      insertText,
+      description: `${s.origin === 'project' ? '[proj] ' : ''}${s.description}`,
+      category: 'skill',
+      autoSubmitOnEnter: mode === 'enable' || mode === 'disable',
+    };
+  });
+}
+
+function getSkillsCommandSuggestions(
+  completedArgs: readonly string[],
+  activeToken: string,
+  workspaceFiles: readonly string[],
+  skills: readonly SkillEntry[]
+): AutocompleteSuggestion[] {
+  if (completedArgs.length === 0) {
+    const q = activeToken.toLowerCase();
+    return SKILLS_SUBCOMMANDS.filter((s) => s.name.startsWith(q) || s.name.includes(q)).map(
+      (spec) => ({
+        id: `skills-sub:${spec.name}`,
+        label: spec.name,
+        insertText: spec.takesArgs ? `${spec.name} ` : spec.name,
+        description: spec.description,
+        category: 'arg',
+        autoSubmitOnEnter: !spec.takesArgs,
+      })
+    );
+  }
+  const sub = completedArgs[0]?.toLowerCase();
+  if (completedArgs.length === 1) {
+    if (sub === 'enable') return getSkillSuggestions(activeToken, skills, 'enable');
+    if (sub === 'disable') return getSkillSuggestions(activeToken, skills, 'disable');
+    if (sub === 'add') return getFileSuggestions(activeToken, workspaceFiles, 'plain_path');
+  }
+  return [];
+}
+
+function getAuthSuggestions(
+  completedArgs: readonly string[],
+  activeToken: string
+): AutocompleteSuggestion[] {
+  const subs = [
+    { name: 'status', takesArgs: false, description: 'Exibir status de conexão e chaves' },
+    { name: 'login', takesArgs: true, description: 'Conectar provedor via navegador/OAuth/API' },
+    { name: 'logout', takesArgs: true, description: 'Remover sessão ou credencial' },
+  ];
+  if (completedArgs.length === 0) {
+    const q = activeToken.toLowerCase();
+    return subs
+      .filter((s) => s.name.startsWith(q) || s.name.includes(q))
+      .map((s) => ({
+        id: `auth-sub:${s.name}`,
+        label: s.name,
+        insertText: s.takesArgs ? `${s.name} ` : s.name,
+        description: s.description,
+        category: 'arg',
+        autoSubmitOnEnter: !s.takesArgs,
+      }));
+  }
+  const sub = completedArgs[0]?.toLowerCase();
+  if (completedArgs.length === 1 && (sub === 'login' || sub === 'logout')) {
+    const q = activeToken.toLowerCase();
+    return PROVIDER_IDS.filter((p) => p.includes(q)).map((provider) => {
+      const immediate =
+        sub === 'logout' || provider === 'claude-cli' || provider === 'codex-cli';
+      return {
+        id: `auth-prov:${sub}:${provider}`,
+        label: provider,
+        insertText: immediate ? provider : `${provider} `,
+        description: PROVIDER_DESCRIPTIONS[provider],
+        category: 'arg',
+        autoSubmitOnEnter: immediate,
+      };
+    });
+  }
+  return [];
+}
+
+function getModelSuggestions(
+  completedArgs: readonly string[],
+  activeToken: string
+): AutocompleteSuggestion[] {
+  if (completedArgs.length >= 1) return [];
+  const q = activeToken.toLowerCase();
+  return MODEL_PRESETS.filter((p) => p.label.toLowerCase().includes(q)).map((p) => ({
+    id: `model:${p.label}`,
+    label: p.label,
+    insertText: p.label,
+    description: p.description,
+    category: 'arg',
+    autoSubmitOnEnter: true,
+  }));
+}
+
+function getResumeSuggestions(
+  completedArgs: readonly string[],
+  activeToken: string,
+  workspaceFiles: readonly string[]
+): AutocompleteSuggestion[] {
+  if (completedArgs.length >= 1) return [];
+  const mdFiles = workspaceFiles.filter((f) => f.toLowerCase().endsWith('.md'));
+  const handoffMd = mdFiles.filter((f) => f.replace(/\\/g, '/').includes('handoffs/'));
+  const otherMd = mdFiles.filter((f) => !f.replace(/\\/g, '/').includes('handoffs/'));
+  return [
+    ...getFileSuggestions(activeToken, handoffMd, 'plain_path'),
+    ...getFileSuggestions(activeToken, otherMd, 'plain_path'),
+  ].slice(0, MAX_FILE_SUGGESTIONS);
+}
+
 /**
  * Compute ranked autocomplete suggestions for the currently edited input string.
  * Pure and stateless so it can be shared between tests and Ink components.
  */
 export function getAutocompleteSuggestions(
   input: string,
-  workspaceFiles: readonly string[] = []
+  workspaceFiles: readonly string[] = [],
+  skills: readonly SkillEntry[] = []
 ): AutocompleteSuggestion[] {
   if (input.length === 0) return [];
 
@@ -248,6 +433,11 @@ export function getAutocompleteSuggestions(
   // Active `@file` token takes priority in prompts, `/feed`, and command arguments.
   if (activeToken.startsWith('@')) {
     return getFileSuggestions(activeToken.slice(1), workspaceFiles, 'at_mention');
+  }
+
+  // Active `$skill` token triggers skill completion in any prompt or argument.
+  if (activeToken.startsWith('$')) {
+    return getSkillSuggestions(activeToken.slice(1), skills, 'dollar');
   }
 
   const trimmedStart = input.trimStart();
@@ -273,6 +463,21 @@ export function getAutocompleteSuggestions(
   }
   if (head === '/config') {
     return getConfigSuggestions(completedArgs, activeToken);
+  }
+  if (head === '/skill' && completedArgs.length === 0) {
+    return getSkillSuggestions(activeToken, skills, 'command_arg');
+  }
+  if (head === '/skills') {
+    return getSkillsCommandSuggestions(completedArgs, activeToken, workspaceFiles, skills);
+  }
+  if (head === '/auth') {
+    return getAuthSuggestions(completedArgs, activeToken);
+  }
+  if (head === '/model') {
+    return getModelSuggestions(completedArgs, activeToken);
+  }
+  if (head === '/resume') {
+    return getResumeSuggestions(completedArgs, activeToken, workspaceFiles);
   }
 
   return [];

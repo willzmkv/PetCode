@@ -7,6 +7,7 @@ import { render as inkRender } from 'ink';
 import { cleanup, render } from 'ink-testing-library';
 import React from 'react';
 import type { PetSnapshot } from '../src/contracts/events';
+import { AgentRuntime } from '../src/agent/runtime';
 import { main } from '../src/index';
 import { PetEngine } from '../src/pet-engine/pet-engine';
 import { App } from '../src/tui/App';
@@ -765,5 +766,101 @@ describe('TUI Layout A', () => {
     stdin.write('\b');
     stdin.write('n\r');
     await waitForFrame(lastFrame, (out) => out.includes('Alerta dispensado.'));
+  });
+
+  it('wires AgentRuntime streaming, secret masking, destructive shell [S/n] guard, /bath compact, LLM handoff, and /resume', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'petcode-tui-agent-'));
+    tempDirs.push(root);
+    const ws = join(root, 'ws');
+    const storageDir = join(ws, '.petcode');
+    const userDir = join(root, 'user');
+
+    const engine = new PetEngine({ storageDir });
+    await engine.init();
+
+    const makeSse = (frames: string[]) =>
+      new Response(
+        new ReadableStream({
+          start(ctrl) {
+            const enc = new TextEncoder();
+            for (const f of frames) ctrl.enqueue(enc.encode(f));
+            ctrl.close();
+          },
+        }),
+        { status: 200 }
+      );
+
+    let turnCall = 0;
+    const runtime = new AgentRuntime({
+      workspaceRoot: ws,
+      userConfigDir: userDir,
+      homeDir: userDir,
+      retainRecentMessages: 2,
+      env: {},
+      cliRunner: async () => ({ installed: false, exitCode: 127, stdout: '', stderr: '' }),
+      fetchFn: async (_url, init) => {
+        turnCall += 1;
+        const reqBody = String(init?.body ?? '');
+        if (reqBody.includes('petcode-handoff-summary')) {
+          return makeSse([
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"{\\"goal\\":\\"Sessao TUI\\",\\"completed\\":[\\"Guard testado\\"],\\"decisions\\":[],\\"nextSteps\\":[\\"Retomar\\"]}"}}\n\n',
+            'data: {"type":"message_stop"}\n\n',
+          ]);
+        }
+        if (turnCall === 1) {
+          return makeSse([
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"c1","name":"bash","input":{"command":"rm -rf ./danger"}}}\n\n',
+            'data: {"type":"content_block_stop","index":0}\n\n',
+            'data: {"type":"message_stop"}\n\n',
+          ]);
+        }
+        return makeSse([
+          'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+          'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Comando bloqueado com segurança."}}\n\n',
+          'data: {"type":"message_stop"}\n\n',
+        ]);
+      },
+    });
+    await runtime.init();
+
+    const { stdin, lastFrame } = render(
+      <App engine={engine} runtime={runtime} initialColumns={120} workspaceFiles={[]} />
+    );
+    await waitForFrame(lastFrame, (out) => out.includes('PETCODE AGENT'));
+    await flushEffects();
+
+    // 1. Secret masking on /auth login
+    stdin.write('/auth login anthropic-api sk-ant-api03-supersecret9999\r');
+    const authFrame = await waitForFrame(lastFrame, (out) => out.includes('Chave salva'));
+    expect(authFrame).not.toContain('supersecret9999');
+    expect(authFrame).toContain('sk-ant...9999');
+
+    // 2. Prompt triggers destructive bash command -> inline [S/n] guard -> user denies with 'n'
+    stdin.write('Delete tmp folder\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Comando destrutivo: rm -rf ./danger [S/n]'));
+
+    stdin.write('n\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Comando bloqueado com segurança.'));
+
+    // 3. Second turn fills history beyond retainRecentMessages=2, then /bath compacts via LLM
+    stdin.write('Segundo turno\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Segundo turno'));
+    await waitForCondition(() => runtime.getState().historyLength >= 4);
+
+    stdin.write('/bath\r');
+    await waitForFrame(
+      lastFrame,
+      (out) => out.includes('Ação aplicada: bath') && out.includes('[compact] Histórico compactado')
+    );
+
+    // 4. Exhaustion banner + 'S' generates LLM handoff & /resume restores it
+    stdin.write('/sim tokens 85\r');
+    await waitForFrame(lastFrame, (out) => out.includes('[S/n]'));
+    stdin.write('S\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Relatório salvo em'));
+
+    stdin.write('/resume\r');
+    await waitForFrame(lastFrame, (out) => out.includes('Sessão retomada: Sessao TUI'));
   });
 });

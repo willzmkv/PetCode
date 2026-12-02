@@ -292,4 +292,42 @@ describe('command-parser', () => {
     expect(parseCommandInput('/sim read "src/my file.ts').kind).toBe('error');
     expect(parseCommandInput("/sim write 'docs/My Notes.md").kind).toBe('error');
   });
+
+  it('parses /auth, /model, /skills, /skill, /compact, /resume, and /abort commands', () => {
+    expect(parseCommandInput('/auth')).toEqual({ kind: 'auth', subcommand: 'status' });
+    expect(parseCommandInput('/auth login google-oauth client.json')).toEqual({
+      kind: 'auth',
+      subcommand: 'login',
+      provider: 'google-oauth',
+      credential: 'client.json',
+    });
+    expect(parseCommandInput('/auth logout claude-cli')).toEqual({
+      kind: 'auth',
+      subcommand: 'logout',
+      provider: 'claude-cli',
+    });
+    expect(parseCommandInput('/auth invalid').kind).toBe('error');
+
+    expect(parseCommandInput('/model')).toEqual({ kind: 'model' });
+    expect(parseCommandInput('/model anthropic-api/claude-sonnet-4-20250514')).toEqual({
+      kind: 'model',
+      spec: 'anthropic-api/claude-sonnet-4-20250514',
+    });
+
+    expect(parseCommandInput('/skills')).toEqual({ kind: 'skills', subcommand: 'list' });
+    expect(parseCommandInput('/skills enable brainstorming')).toEqual({
+      kind: 'skills',
+      subcommand: 'enable',
+      arg: 'brainstorming',
+    });
+    expect(parseCommandInput('/skill').kind).toBe('error');
+    expect(parseCommandInput('/skill brainstorming gere ideias').kind).toBe('skill');
+    expect(parseCommandInput('/compact')).toEqual({ kind: 'compact' });
+    expect(parseCommandInput('/abort')).toEqual({ kind: 'abort' });
+    expect(parseCommandInput('/resume')).toEqual({ kind: 'resume' });
+    expect(parseCommandInput('/resume .petcode/handoffs/last.md')).toEqual({
+      kind: 'resume',
+      filePath: '.petcode/handoffs/last.md',
+    });
+  });
 });

@@ -1,8 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import {
-  applyAutocompleteSuggestion,
-  getAutocompleteSuggestions,
-} from '../src/tui/autocomplete';
+import { applyAutocompleteSuggestion, getAutocompleteSuggestions } from '../src/tui/autocomplete';
+import type { SkillEntry } from '../src/skills/types';
 import { COMMAND_SPECS, CONFIG_FIELD_SPECS, parseCommandInput } from '../src/tui/command-parser';
 
 const SAMPLE_FILES = [
@@ -162,5 +160,61 @@ describe('autocomplete', () => {
     expect(applyAutocompleteSuggestion('olhar @src/i e @docs', fileSugg[0])).toBe(
       'olhar @src/i e @docs/ROADMAP.md '
     );
+  });
+
+  it('suggests $skills, /skill <name>, /skills subcommands, /auth providers, /model presets, and /resume files', () => {
+    const sampleSkills: SkillEntry[] = [
+      {
+        name: 'Brainstorming Ideas',
+        slug: 'brainstorming',
+        description: 'Explore design first',
+        filePath: 'C:/skills/brainstorming/SKILL.md',
+        baseDir: 'C:/skills/brainstorming',
+        origin: 'global',
+        sourceLabel: '~/.agents/skills',
+        disabled: false,
+        hasScripts: false,
+        hasReferences: false,
+      },
+      {
+        name: 'Disabled Tool',
+        slug: 'disabled-tool',
+        description: 'Off',
+        filePath: 'C:/skills/disabled/SKILL.md',
+        baseDir: 'C:/skills/disabled',
+        origin: 'global',
+        sourceLabel: '~/.agents/skills',
+        disabled: true,
+        hasScripts: false,
+        hasReferences: false,
+      },
+    ];
+
+    const dollarSkills = getAutocompleteSuggestions('use $brain', SAMPLE_FILES, sampleSkills);
+    expect(dollarSkills.map((s) => s.label)).toEqual(['$brainstorming']);
+    expect(dollarSkills[0].insertText).toBe('$brainstorming ');
+    expect(dollarSkills[0].autoSubmitOnEnter).toBe(false);
+
+    const slashSkill = getAutocompleteSuggestions('/skill b', SAMPLE_FILES, sampleSkills);
+    expect(slashSkill.map((s) => s.label)).toEqual(['brainstorming']);
+
+    const skillsEnable = getAutocompleteSuggestions('/skills enable dis', SAMPLE_FILES, sampleSkills);
+    expect(skillsEnable.map((s) => s.label)).toEqual(['disabled-tool']);
+
+    const authSubs = getAutocompleteSuggestions('/auth lo', SAMPLE_FILES, sampleSkills);
+    expect(authSubs.map((s) => s.label)).toEqual(['login', 'logout']);
+
+    const authProviders = getAutocompleteSuggestions('/auth login clau', SAMPLE_FILES, sampleSkills);
+    expect(authProviders.map((s) => s.label)).toEqual(['claude-cli']);
+
+    const models = getAutocompleteSuggestions('/model goo', SAMPLE_FILES, sampleSkills);
+    expect(models[0].label).toContain('google-oauth');
+
+    const resumeFiles = getAutocompleteSuggestions(
+      '/resume ',
+      ['.petcode/handoffs/latest.md', 'README.md'],
+      sampleSkills
+    );
+    expect(resumeFiles[0].label).toBe('.petcode/handoffs/latest.md');
   });
 });

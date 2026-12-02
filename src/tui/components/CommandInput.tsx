@@ -1,5 +1,6 @@
 import { Box, Text, useInput, useStdin } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
+import type { SkillEntry } from '../../skills/types';
 import {
   applyAutocompleteSuggestion,
   getAutocompleteSuggestions,
@@ -10,7 +11,9 @@ export interface CommandInputProps {
   placeholder?: string;
   onSubmit: (value: string) => void;
   onInputEnd?: () => void;
+  onEscapeWhenIdle?: () => void;
   workspaceFiles?: readonly string[];
+  skills?: readonly SkillEntry[];
   suggestionsEnabled?: boolean;
   maxVisibleSuggestions?: number;
   showDescriptions?: boolean;
@@ -57,7 +60,9 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   placeholder = 'Digite /help ou prompt...',
   onSubmit,
   onInputEnd,
+  onEscapeWhenIdle,
   workspaceFiles = [],
+  skills = [],
   suggestionsEnabled = true,
   maxVisibleSuggestions = DEFAULT_MAX_VISIBLE_SUGGESTIONS,
   showDescriptions = true,
@@ -72,7 +77,9 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   const pendingCrRef = useRef(false);
   const onSubmitRef = useRef(onSubmit);
   const onInputEndRef = useRef(onInputEnd);
+  const onEscapeWhenIdleRef = useRef(onEscapeWhenIdle);
   const workspaceFilesRef = useRef(workspaceFiles);
+  const skillsRef = useRef(skills);
   const suggestionsEnabledRef = useRef(suggestionsEnabled);
 
   const { isRawModeSupported, stdin } = useStdin();
@@ -80,7 +87,9 @@ export const CommandInput: React.FC<CommandInputProps> = ({
 
   onSubmitRef.current = onSubmit;
   onInputEndRef.current = onInputEnd;
+  onEscapeWhenIdleRef.current = onEscapeWhenIdle;
   workspaceFilesRef.current = workspaceFiles;
+  skillsRef.current = skills;
   suggestionsEnabledRef.current = suggestionsEnabled;
 
   const updateInputState = (nextValue: string) => {
@@ -100,7 +109,11 @@ export const CommandInput: React.FC<CommandInputProps> = ({
     ) {
       return [];
     }
-    return getAutocompleteSuggestions(currentValue, workspaceFilesRef.current);
+    return getAutocompleteSuggestions(
+      currentValue,
+      workspaceFilesRef.current,
+      skillsRef.current
+    );
   };
 
   useInput(
@@ -111,6 +124,8 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         if (active.length > 0) {
           dismissedForValueRef.current = valueRef.current;
           setDismissedForValue(valueRef.current);
+        } else {
+          onEscapeWhenIdleRef.current?.();
         }
         return;
       }
@@ -247,7 +262,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
 
   const suggestions =
     rawModeActive && suggestionsEnabled && dismissedForValue !== value
-      ? getAutocompleteSuggestions(value, workspaceFiles)
+      ? getAutocompleteSuggestions(value, workspaceFiles, skills)
       : [];
   const maxVisible = Math.max(1, maxVisibleSuggestions);
   const safeSelected =

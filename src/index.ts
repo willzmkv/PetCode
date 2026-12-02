@@ -2,6 +2,7 @@
 import { render } from 'ink';
 import React from 'react';
 import pkg from '../package.json';
+import { AgentRuntime } from './agent/runtime';
 import { PetEngine } from './pet-engine/pet-engine';
 import { App } from './tui/App';
 
@@ -22,7 +23,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
         '  pet --version  Exibe a versão instalada',
         '  pet --help     Exibe esta ajuda',
         '',
-        'Comandos internos: /feed /water /bath /play /pet /sleep /wake /heal /switch-pet /config /sim /quit',
+        'Comandos internos: /auth /model /skills /skill /compact /resume /abort /feed /water /bath /play /pet /sleep /wake /heal /switch-pet /config /sim /quit',
       ].join('\n')
     );
     return;
@@ -48,6 +49,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   });
 
   await engine.init();
+  const runtime = new AgentRuntime();
+  await runtime.init();
   phase = 'running';
 
   const subscribeWarnings = (listener: (message: string) => void): (() => void) => {
@@ -60,6 +63,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<void
   const instance = render(
     React.createElement(App, {
       engine,
+      runtime,
       initialLogs: startupWarnings.length > 0 ? startupWarnings : undefined,
       subscribeWarnings,
       onQuit: () => {
