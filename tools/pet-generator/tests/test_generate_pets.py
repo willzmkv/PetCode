@@ -107,11 +107,36 @@ def test_generate_all_pets_writes_valid_lf_json_with_grounded_poses_and_breathin
             pet_spec["idle"],
             pet_spec["eye_rows"],
             pet_spec["sleep_w"],
+            pet_spec["facing"],
         )
         assert len(states) == 19
         sleep_frames = states["sleeping"]["frames"]
         assert len(sleep_frames) == 2
         assert sleep_frames[0] != sleep_frames[1]
+
+        # Ensure walk_right faces right (head/front leads right, tail behind on left)
+        # and walk_left faces left (exact horizontal mirror of walk_right)
+        walk_r0 = states["walk_right"]["frames"][0]
+        walk_l0 = states["walk_left"]["frames"][0]
+        assert walk_l0 == [row[::-1] for row in walk_r0]
+
+        def top_vs_all_mean_x(frame: list[str]) -> tuple[float, float]:
+            all_xs = [c for r in range(SPRITE_HEIGHT) for c in range(SPRITE_WIDTH) if frame[r][c] == "#"]
+            top_xs = [c for r in range(12) for c in range(SPRITE_WIDTH) if frame[r][c] == "#"]
+            return sum(top_xs) / len(top_xs), sum(all_xs) / len(all_xs)
+
+        top_r, all_r = top_vs_all_mean_x(walk_r0)
+        top_l, all_l = top_vs_all_mean_x(walk_l0)
+        if pet_spec["id"] == "galinha":
+            # Beak on rows 9..11 must be on right side in walk_right and left side in walk_left
+            beak_r = [c for r in (9, 10, 11) for c in range(SPRITE_WIDTH) if walk_r0[r][c] == "#"]
+            assert max(beak_r) > 22
+            assert top_r > all_r
+            assert top_l < all_l
+        else:
+            # Head mass leads forward relative to tail mass
+            assert top_r > all_r
+            assert top_l < all_l
 
         for grounded_state in ("idle", "eating", "drinking", "sad", "sick", "waking", "sleeping"):
             for frame in states[grounded_state]["frames"]:

@@ -348,4 +348,46 @@ describe('sprite-loader', () => {
       await rm(emptyDir, { recursive: true, force: true });
     }
   });
+
+  it('orients walk_right facing right and walk_left facing left across all 5 pets', async () => {
+    const overlap = (a: string[], b: string[]): number => {
+      let count = 0;
+      for (let r = 0; r < a.length; r++) {
+        for (let c = 0; c < a[r].length; c++) {
+          if (a[r][c] === '#' && b[r][c] === '#') count += 1;
+        }
+      }
+      return count;
+    };
+
+    const snoopy = await loadPetAsset('snoopy');
+    const snoopyIdle = snoopy.states.idle.frames[0];
+    const snoopyMirroredIdle = mirrorFrameHorizontal(snoopyIdle);
+    for (const f of resolveStateAnimation(snoopy, 'walk_right').frames) {
+      expect(overlap(f, snoopyMirroredIdle)).toBeGreaterThan(overlap(f, snoopyIdle));
+    }
+    for (const f of resolveStateAnimation(snoopy, 'walk_left').frames) {
+      expect(overlap(f, snoopyIdle)).toBeGreaterThan(overlap(f, snoopyMirroredIdle));
+    }
+
+    for (const id of ['coelho', 'cachorro', 'gato', 'galinha'] as const) {
+      const asset = await loadPetAsset(id);
+      const wr0 = resolveStateAnimation(asset, 'walk_right').frames[0];
+      const wl0 = resolveStateAnimation(asset, 'walk_left').frames[0];
+      expect(wl0).toEqual(mirrorFrameHorizontal(wr0));
+
+      const xs = (rows: string[], maxRow: number): number[] => {
+        const out: number[] = [];
+        for (let r = 0; r < maxRow; r++) {
+          for (let c = 0; c < rows[r].length; c++) {
+            if (rows[r][c] === '#') out.push(c);
+          }
+        }
+        return out;
+      };
+      const mean = (arr: number[]) => arr.reduce((a, b) => a + b, 0) / arr.length;
+      expect(mean(xs(wr0, 12))).toBeGreaterThan(mean(xs(wr0, 24)));
+      expect(mean(xs(wl0, 12))).toBeLessThan(mean(xs(wl0, 24)));
+    }
+  });
 });

@@ -6,8 +6,8 @@
   "bubbleOffset": { "dx": 18, "dy": -9 },
   "strips": [
     { "state": "idle",        "box": [15, 48, 496, 166],    "expected_frames": 4, "fps": 3, "loop": true },
-    { "state": "walk_right",  "box": [522, 48, 1012, 166],  "expected_frames": 4, "fps": 5, "loop": true },
-    { "state": "walk_left",   "box": [1036, 48, 1522, 166], "expected_frames": 4, "fps": 5, "loop": true },
+    { "state": "walk_right",  "box": [1036, 48, 1522, 166], "expected_frames": 4, "fps": 5, "loop": true },
+    { "state": "walk_left",   "box": [522, 48, 1012, 166],  "expected_frames": 4, "fps": 5, "loop": true },
     { "state": "happy",       "box": [15, 222, 488, 348],   "expected_frames": 4, "fps": 5, "loop": true },
     { "state": "thinking",    "box": [522, 218, 1012, 346], "expected_frames": 4, "fps": 3, "loop": true, "strip_top_px": 48 },
     { "state": "reading",     "box": [1045, 222, 1520, 348],"expected_frames": 4, "fps": 3, "loop": true },

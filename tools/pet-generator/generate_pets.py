@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 SPRITE_WIDTH = 32
 SPRITE_HEIGHT = 24
@@ -19,6 +19,7 @@ class PetSpec(TypedDict):
     id: str
     name: str
     species: str
+    facing: Literal["left", "right"]
     bubbleOffset: BubbleOffset
     eye_rows: list[int]
     sleep_w: int
@@ -154,11 +155,20 @@ def make_sleep_pose(width: int = 18, breath: bool = False) -> list[str]:
 
 
 def build_states(
-    pet_id: str, idle: list[str], eye_rows: list[int], sleep_w: int
+    pet_id: str,
+    idle: list[str],
+    eye_rows: list[int],
+    sleep_w: int,
+    facing: Literal["left", "right"] = "right",
 ) -> dict[str, dict[str, Any]]:
     """Build all 19 canonical animation states from a validated 32x24 idle pose."""
     validate_frame(idle, f"{pet_id}.idle")
     idle_blink = blink_eyes(idle, eye_rows)
+    right_pose = idle if facing == "right" else mirror_frame(idle)
+    walk_right_1 = shift_frame(right_pose, dx=1, dy=0)
+    walk_right_2 = shift_frame(right_pose, dx=1, dy=-1)
+    walk_right_frames = [right_pose, walk_right_1, walk_right_2, walk_right_1]
+    walk_left_frames = [mirror_frame(f) for f in walk_right_frames]
     walk_1 = shift_frame(idle, dx=1, dy=0)
     walk_2 = shift_frame(idle, dx=1, dy=-1)
     jump_1 = shift_frame(idle, dx=0, dy=-2)
@@ -170,12 +180,8 @@ def build_states(
 
     states: dict[str, dict[str, Any]] = {
         "idle": {"fps": 2, "loop": True, "frames": [idle, idle, idle_blink, idle]},
-        "walk_right": {"fps": 5, "loop": True, "frames": [idle, walk_1, walk_2, walk_1]},
-        "walk_left": {
-            "fps": 5,
-            "loop": True,
-            "frames": [mirror_frame(f) for f in [idle, walk_1, walk_2, walk_1]],
-        },
+        "walk_right": {"fps": 5, "loop": True, "frames": walk_right_frames},
+        "walk_left": {"fps": 5, "loop": True, "frames": walk_left_frames},
         "happy": {"fps": 5, "loop": True, "frames": [idle, jump_1, jump_2, jump_1]},
         "thinking": {"fps": 2, "loop": True, "frames": [idle, idle_blink]},
         "reading": {"fps": 2, "loop": True, "frames": [idle, idle, idle_blink]},
@@ -206,6 +212,7 @@ PETS: list[PetSpec] = [
         "id": "coelho",
         "name": "Coelho",
         "species": "rabbit",
+        "facing": "right",
         "bubbleOffset": {"dx": 20, "dy": -10},
         "eye_rows": [7, 8],
         "sleep_w": 16,
@@ -240,6 +247,7 @@ PETS: list[PetSpec] = [
         "id": "cachorro",
         "name": "Cachorro",
         "species": "dog",
+        "facing": "left",
         "bubbleOffset": {"dx": 18, "dy": -9},
         "eye_rows": [6, 7],
         "sleep_w": 18,
@@ -274,6 +282,7 @@ PETS: list[PetSpec] = [
         "id": "gato",
         "name": "Gato",
         "species": "cat",
+        "facing": "left",
         "bubbleOffset": {"dx": 18, "dy": -9},
         "eye_rows": [7, 8],
         "sleep_w": 17,
@@ -308,6 +317,7 @@ PETS: list[PetSpec] = [
         "id": "galinha",
         "name": "Galinha",
         "species": "chicken",
+        "facing": "left",
         "bubbleOffset": {"dx": 17, "dy": -9},
         "eye_rows": [7, 8],
         "sleep_w": 16,
@@ -355,7 +365,13 @@ def generate_all_pets(out_dir: Path) -> list[Path]:
             "frameHeight": SPRITE_HEIGHT,
             "anchor": "bottom-center",
             "bubbleOffset": pet["bubbleOffset"],
-            "states": build_states(pet["id"], pet["idle"], pet["eye_rows"], pet["sleep_w"]),
+            "states": build_states(
+                pet["id"],
+                pet["idle"],
+                pet["eye_rows"],
+                pet["sleep_w"],
+                pet["facing"],
+            ),
         }
         out_path = out_dir / f"{pet['id']}.pet.json"
         with out_path.open("w", encoding="utf-8", newline="\n") as f:

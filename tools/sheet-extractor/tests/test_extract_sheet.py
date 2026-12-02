@@ -344,6 +344,22 @@ def test_extract_snoopy_reference_sheet_produces_19_valid_states(tmp_path: Path)
             active_pixels = sum(row.count("#") for row in frame)
             assert active_pixels >= 20, f"{state}#{idx} unexpectedly sparse ({active_pixels})"
 
+    # Snoopy's idle pose faces LEFT; walk_left must match idle orientation and walk_right must match mirrored idle
+    idle_ref = data["states"]["idle"]["frames"][0]
+    mirrored_idle_ref = [row[::-1] for row in idle_ref]
+
+    def overlap(a: list[str], b: list[str]) -> int:
+        return sum(a[r][c] == "#" and b[r][c] == "#" for r in range(24) for c in range(32))
+
+    for idx, frame in enumerate(data["states"]["walk_right"]["frames"]):
+        assert overlap(frame, mirrored_idle_ref) > overlap(frame, idle_ref), (
+            f"walk_right[{idx}] faces left (moonwalking backwards)"
+        )
+    for idx, frame in enumerate(data["states"]["walk_left"]["frames"]):
+        assert overlap(frame, idle_ref) > overlap(frame, mirrored_idle_ref), (
+            f"walk_left[{idx}] faces right (moonwalking backwards)"
+        )
+
 
 def test_strip_top_px_removes_disconnected_bubbles_without_clipping_head(tmp_path: Path):
     im = Image.new("RGBA", (200, 120), (255, 255, 255, 255))
