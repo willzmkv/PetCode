@@ -4,11 +4,14 @@ import sys
 
 import numpy as np
 from PIL import Image, ImageDraw
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from extract_sheet import (
     extract_outline_1bit,
     extract_sheet,
+    find_frame_spans,
+    main,
     standardize_frame,
     to_half_blocks,
 )
@@ -102,6 +105,15 @@ def test_standardize_frame_empty_mask_returns_blank_grid():
     assert all(row == "." * 32 for row in frame)
 
 
+def test_standardize_frame_preserves_thin_diagonal_stroke():
+    # A 1px diagonal stroke inside a large bounding box has block.mean() < 0.28 in every block
+    patch = np.eye(120, dtype=bool)
+    frame = standardize_frame(patch, target_w=32, target_h=24)
+    active = sum(row.count("#") for row in frame)
+    assert active >= 16, f"thin diagonal collapsed (active={active})"
+    assert "#" in frame[-1]
+
+
 def test_extract_outline_1bit_hollows_thick_blob_and_preserves_thin_lines():
     blob = np.zeros((7, 7), dtype=bool)
     blob[1:6, 1:6] = True
@@ -114,7 +126,40 @@ def test_extract_outline_1bit_hollows_thick_blob_and_preserves_thin_lines():
     assert np.array_equal(extract_outline_1bit(line), line)
 
 
-def test_extract_sheet_produces_valid_pet_json_and_preview(tmp_path: Path):
+def test_to_half_blocks_exact_glyphs_and_odd_row_count():
+    rows = [
+        "#.#.",
+        "##..",
+        ".#.#",
+    ]
+    hb = to_half_blocks(rows)
+    assert hb == ["█▄▀ ", " ▀ ▀"]
+
+
+def test_find_frame_spans_bridged_retry_and_min_width():
+    mask = np.zeros((20, 80), dtype=bool)
+    mask[2:18, 2:6] = True  # width 4 (< min_width=12) noise speck
+    mask[2:18, 15:30] = True  # frame 1 (width 15)
+    mask[2:18, 32:47] = True  # frame 2 (gap = 2px -> bridged under gap_tolerance=4, split under 1)
+    spans = find_frame_spans(mask, expected_frames=2, gap_tolerance=4, min_width=12)
+    assert spans == [(15, 29), (32, 46)]
+
+
+def test_find_frame_spans_does_not_silently_split_without_flag():
+    mask = np.zeros((20, 100), dtype=bool)
+    mask[2:18, 10:25] = True
+    mask[2:18, 50:65] = True
+    # Only 2 frames exist, expected_frames=4 -> must NOT fabricate 4 spans by default
+    spans = find_frame_spans(mask, expected_frames=4, gap_tolerance=4, min_width=12)
+    assert spans == [(10, 24), (50, 64)]
+
+    split_spans = find_frame_spans(
+        mask, expected_frames=4, gap_tolerance=4, min_width=12, allow_uniform_split=True
+    )
+    assert len(split_spans) == 4
+
+
+def test_extract_sheet_produces_valid_pet_json_and_preview_with_lf(tmp_path: Path):
     sheet_path, map_path = _make_synthetic_sheet(tmp_path)
     out_json = tmp_path / "testpet.pet.json"
     out_html = tmp_path / "preview.html"
@@ -124,6 +169,9 @@ def test_extract_sheet_produces_valid_pet_json_and_preview(tmp_path: Path):
     assert report["errors"] == []
     assert out_json.exists()
     assert out_html.exists()
+    assert b"\r\n" not in out_json.read_bytes()
+    assert b"\r\n" not in out_html.read_bytes()
+
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["version"] == 1
     assert data["anchor"] == "bottom-center"
@@ -142,6 +190,124 @@ def test_extract_sheet_produces_valid_pet_json_and_preview(tmp_path: Path):
     assert all(len(line) == 32 for line in hb)
 
 
+def test_extract_sheet_reports_frame_mismatch_without_silent_split(tmp_path: Path):
+    sheet_path, map_path = _make_synthetic_sheet(tmp_path)
+    sheet_map = json.loads(map_path.read_text(encoding="utf-8"))
+    # Synthetic sleeping box only has 2 frames, ask for 4
+    sheet_map["strips"][1]["expected_frames"] = 4
+    map_path.write_text(json.dumps(sheet_map), encoding="utf-8")
+
+    out_json = tmp_path / "mismatch.pet.json"
+    report = extract_sheet(sheet_path, map_path, out_json)
+    assert any("sleeping" in err and "expected 4" in err and "extracted 2" in err for err in report["errors"])
+
+
+def test_extract_sheet_reports_out_of_bounds_empty_box_missing_idle_and_duplicate(tmp_path: Path):
+    im = Image.new("RGBA", (120, 80), (255, 255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle([10, 10, 40, 60], outline=(10, 10, 10, 255), width=3)
+    sheet_path = tmp_path / "edge.png"
+    im.save(sheet_path)
+
+    map_path = tmp_path / "edge_map.json"
+    map_path.write_text(
+        json.dumps(
+            {
+                "id": "edge",
+                "name": "Edge",
+                "species": "dog",
+                "strips": [
+                    {"state": "happy", "box": [5, 5, 50, 70], "expected_frames": 1},
+                    {"state": "happy", "box": [5, 5, 50, 70], "expected_frames": 1},
+                    {"state": "sad", "box": [200, 200, 250, 250], "expected_frames": 1},
+                    {
+                        "state": "thinking",
+                        "box": [5, 5, 110, 70],
+                        "expected_frames": 1,
+                        "explicit_frames": [{"box": [60, 10, 105, 60]}],
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_json = tmp_path / "edge.pet.json"
+    report = extract_sheet(sheet_path, map_path, out_json)
+    errors_joined = "\n".join(report["errors"])
+    assert "duplicate" in errors_joined.lower()
+    assert "sad" in errors_joined
+    assert "thinking" in errors_joined
+    assert "idle" in errors_joined.lower()
+
+
+def test_extract_sheet_supports_legacy_1d_explicit_frames(tmp_path: Path):
+    im = Image.new("RGBA", (200, 80), (255, 255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    draw.rectangle([20, 15, 55, 65], outline=(10, 10, 10, 255), width=3)
+    draw.rectangle([90, 15, 130, 65], outline=(10, 10, 10, 255), width=3)
+    sheet_path = tmp_path / "legacy.png"
+    im.save(sheet_path)
+
+    map_path = tmp_path / "legacy_map.json"
+    map_path.write_text(
+        json.dumps(
+            {
+                "id": "leg",
+                "name": "Leg",
+                "species": "dog",
+                "strips": [
+                    {
+                        "state": "idle",
+                        "box": [10, 10, 160, 70],
+                        "expected_frames": 2,
+                        "explicit_frames": [[18, 57], [88, 132]],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_json = tmp_path / "leg.pet.json"
+    report = extract_sheet(sheet_path, map_path, out_json)
+    assert report["errors"] == []
+    data = json.loads(out_json.read_text(encoding="utf-8"))
+    assert len(data["states"]["idle"]["frames"]) == 2
+
+    # Out-of-range 1D span should report an error
+    map_bad = json.loads(map_path.read_text(encoding="utf-8"))
+    map_bad["strips"][0]["explicit_frames"] = [[18, 57], [300, 340]]
+    map_path.write_text(json.dumps(map_bad), encoding="utf-8")
+    bad_report = extract_sheet(sheet_path, map_path, out_json)
+    assert len(bad_report["errors"]) >= 1
+
+
+def test_main_exits_nonzero_on_extraction_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    sheet_path, map_path = _make_synthetic_sheet(tmp_path)
+    sheet_map = json.loads(map_path.read_text(encoding="utf-8"))
+    sheet_map["strips"] = [s for s in sheet_map["strips"] if s["state"] != "idle"]
+    map_path.write_text(json.dumps(sheet_map), encoding="utf-8")
+
+    out_json = tmp_path / "bad.pet.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "extract_sheet.py",
+            "--image",
+            str(sheet_path),
+            "--map",
+            str(map_path),
+            "--out",
+            str(out_json),
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+
+
 def test_extract_snoopy_reference_sheet_produces_19_valid_states(tmp_path: Path):
     repo_root = Path(__file__).resolve().parents[3]
     sheet_path = repo_root / "docs" / "references" / "snoopy-sheet-ref.png"
@@ -158,6 +324,7 @@ def test_extract_snoopy_reference_sheet_produces_19_valid_states(tmp_path: Path)
     assert report["errors"] == []
     assert out_json.exists()
     assert out_html.exists()
+    assert b"\r\n" not in out_json.read_bytes()
 
     data = json.loads(out_json.read_text(encoding="utf-8"))
     assert data["id"] == "snoopy"
@@ -181,6 +348,8 @@ def test_extract_snoopy_reference_sheet_produces_19_valid_states(tmp_path: Path)
 def test_strip_top_px_removes_disconnected_bubbles_without_clipping_head(tmp_path: Path):
     im = Image.new("RGBA", (200, 120), (255, 255, 255, 255))
     draw = ImageDraw.Draw(im)
+    # Idle dummy frame on right-bottom or separate strip
+    draw.rectangle([150, 50, 185, 110], outline=(20, 20, 20, 255), width=3)
     # Character body from y=20..110, x=40..80, with a narrow peak at y=20..30 (x=55..65)
     draw.rectangle([55, 20, 65, 35], fill=(20, 20, 20, 255))
     draw.rectangle([40, 35, 80, 110], outline=(20, 20, 20, 255), width=4)
@@ -198,13 +367,18 @@ def test_strip_top_px_removes_disconnected_bubbles_without_clipping_head(tmp_pat
                 "species": "dog",
                 "strips": [
                     {
+                        "state": "idle",
+                        "box": [145, 45, 195, 115],
+                        "expected_frames": 1,
+                    },
+                    {
                         "state": "thinking",
-                        "box": [10, 4, 180, 115],
+                        "box": [10, 4, 145, 115],
                         "strip_top_px": 30,
                         "expected_frames": 1,
                         "fps": 3,
                         "loop": True,
-                    }
+                    },
                 ],
             }
         ),
@@ -245,6 +419,11 @@ def test_explicit_frames_supports_2d_box_and_exclude_rects(tmp_path: Path):
                 "species": "dog",
                 "strips": [
                     {
+                        "state": "idle",
+                        "box": [130, 40, 195, 110],
+                        "expected_frames": 1,
+                    },
+                    {
                         "state": "interacting",
                         "box": [10, 5, 200, 110],
                         "expected_frames": 2,
@@ -254,7 +433,7 @@ def test_explicit_frames_supports_2d_box_and_exclude_rects(tmp_path: Path):
                             {"box": [12, 8, 122, 108], "exclude": [[90, 60, 125, 95]]},
                             {"box": [92, 8, 190, 108], "exclude": [[70, 8, 118, 40]]},
                         ],
-                    }
+                    },
                 ],
             }
         ),
@@ -266,8 +445,7 @@ def test_explicit_frames_supports_2d_box_and_exclude_rects(tmp_path: Path):
     assert report["errors"] == []
     frames = json.loads(out_json.read_text(encoding="utf-8"))["states"]["interacting"]["frames"]
     assert len(frames) == 2
-    # Frame 1 has its bubble in upper-right -> upper-right quadrant active, lower-right has body
+    # Frame 1 has its bubble in upper-right -> upper-right quadrant active
     assert "#" in frames[0][0][16:]
     # Frame 2 has its note in lower-left and NO bubble in upper-left -> upper-left empty
     assert "#" not in "".join(row[:12] for row in frames[1][:6])
-

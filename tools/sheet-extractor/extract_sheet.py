@@ -6,28 +6,32 @@ import html
 import io
 import json
 from pathlib import Path
+import sys
 from typing import Any
 
 import numpy as np
 from PIL import Image
 
+SPRITE_WIDTH = 32
+SPRITE_HEIGHT = 24
+
 
 def load_grayscale_over_white(image_path: Path) -> np.ndarray:
     """Load an image, composite alpha over pure white, and return 8-bit grayscale."""
-    im = Image.open(image_path).convert("RGBA")
-    bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
-    comp = Image.alpha_composite(bg, im).convert("L")
-    return np.array(comp)
+    with Image.open(image_path) as raw_im:
+        im = raw_im.convert("RGBA")
+        bg = Image.new("RGBA", im.size, (255, 255, 255, 255))
+        comp = Image.alpha_composite(bg, im).convert("L")
+        return np.array(comp)
 
 
-def find_frame_spans(
+def _detect_raw_spans(
     patch_dark: np.ndarray,
-    expected_frames: int,
-    gap_tolerance: int = 4,
-    min_width: int = 12,
+    gap_tolerance: int,
+    min_width: int,
 ) -> list[tuple[int, int]]:
-    """Segment horizontal frame spans inside a strip binary mask."""
-    col_has = patch_dark.sum(axis=0) > 0
+    """Return inclusive [start, end] column spans of active pixels bridged across small gaps."""
+    col_has = patch_dark.any(axis=0)
     spans: list[tuple[int, int]] = []
     in_span = False
     start = 0
@@ -46,24 +50,32 @@ def find_frame_spans(
     if in_span:
         spans.append((start, len(col_has) - 1))
 
-    spans = [(a, b) for (a, b) in spans if (b - a + 1) >= min_width]
+    return [(a, b) for (a, b) in spans if (b - a + 1) >= min_width]
+
+
+def find_frame_spans(
+    patch_dark: np.ndarray,
+    expected_frames: int,
+    gap_tolerance: int = 4,
+    min_width: int = 12,
+    allow_uniform_split: bool = False,
+) -> list[tuple[int, int]]:
+    """Segment horizontal inclusive [start, end] frame spans inside a strip binary mask."""
+    spans = _detect_raw_spans(patch_dark, gap_tolerance, min_width)
     if len(spans) == expected_frames or expected_frames <= 0:
         return spans
 
-    # Retry with tighter gap tolerance if adjacent frames bridged
+    # Retry once with tighter gap tolerance if adjacent frames bridged
     if len(spans) < expected_frames and gap_tolerance > 1:
-        tighter = find_frame_spans(
-            patch_dark, expected_frames, gap_tolerance=1, min_width=min_width
-        )
+        tighter = _detect_raw_spans(patch_dark, gap_tolerance=1, min_width=min_width)
         if len(tighter) == expected_frames:
             return tighter
 
-    # Fallback: split wide spans proportionally when icons/props connect frames
-    if len(spans) < expected_frames and spans:
-        total_span_w = sum(b - a + 1 for a, b in spans)
-        if total_span_w > 0:
-            x_min = spans[0][0]
-            x_max = spans[-1][1]
+    # Optional uniform split only when caller explicitly opts in
+    if allow_uniform_split and len(spans) < expected_frames and spans:
+        x_min = spans[0][0]
+        x_max = spans[-1][1]
+        if (x_max - x_min + 1) >= expected_frames:
             step = (x_max - x_min + 1) / expected_frames
             return [
                 (int(round(x_min + i * step)), int(round(x_min + (i + 1) * step)) - 1)
@@ -95,14 +107,34 @@ def extract_outline_1bit(binary: np.ndarray) -> np.ndarray:
     return outline
 
 
+def _resample_mask(
+    crop: np.ndarray,
+    new_h: int,
+    new_w: int,
+    min_density: float | None,
+) -> np.ndarray:
+    """Resample binary crop using area density threshold, or max-pooling when min_density is None."""
+    ch, cw = crop.shape
+    resized = np.zeros((new_h, new_w), dtype=bool)
+    for r in range(new_h):
+        y0 = int(r * ch / new_h)
+        y1 = max(y0 + 1, int((r + 1) * ch / new_h))
+        for c in range(new_w):
+            x0 = int(c * cw / new_w)
+            x1 = max(x0 + 1, int((c + 1) * cw / new_w))
+            block = crop[y0:y1, x0:x1]
+            resized[r, c] = block.any() if min_density is None else (block.mean() >= min_density)
+    return resized
+
+
 def standardize_frame(
     mask: np.ndarray,
-    target_w: int = 32,
-    target_h: int = 24,
+    target_w: int = SPRITE_WIDTH,
+    target_h: int = SPRITE_HEIGHT,
 ) -> list[str]:
     """Crop, aspect-fit resize, outline-extract, and bottom-center anchor into 32x24 1-bit rows."""
     ys, xs = np.where(mask)
-    if len(ys) == 0:
+    if ys.size == 0:
         return ["." * target_w for _ in range(target_h)]
 
     crop = mask[ys.min() : ys.max() + 1, xs.min() : xs.max() + 1]
@@ -112,16 +144,10 @@ def standardize_frame(
     new_w = max(1, min(target_w, int(round(cw * scale))))
     new_h = max(1, min(target_h, int(round(ch * scale))))
 
-    # Area/max-pool resampling preserves thin outline strokes better than blind nearest-neighbor
-    resized = np.zeros((new_h, new_w), dtype=bool)
-    for r in range(new_h):
-        y0 = int(r * ch / new_h)
-        y1 = max(y0 + 1, int((r + 1) * ch / new_h))
-        for c in range(new_w):
-            x0 = int(c * cw / new_w)
-            x1 = max(x0 + 1, int((c + 1) * cw / new_w))
-            block = crop[y0:y1, x0:x1]
-            resized[r, c] = block.mean() >= 0.28
+    # Area resampling preserves stroke weight; fall back to max-pool if a 1px stroke collapses
+    resized = _resample_mask(crop, new_h, new_w, min_density=0.28)
+    if not np.any(resized):
+        resized = _resample_mask(crop, new_h, new_w, min_density=None)
 
     outlined = extract_outline_1bit(resized)
 
@@ -200,9 +226,9 @@ pre.grid {{ font-family:'Cascadia Mono','Consolas',monospace; font-size:8px; lin
 
 
 def strip_top_components(mask: np.ndarray, strip_top_px: int) -> np.ndarray:
-    """Remove 8-connected components wholly above strip_top_px while preserving taller bodies."""
+    """Remove 8-connected components with max row < strip_top_px (half-open y < strip_top_px)."""
     if strip_top_px <= 0:
-        return mask
+        return mask.copy()
     h, w = mask.shape
     visited = np.zeros((h, w), dtype=bool)
     cleaned = mask.copy()
@@ -234,32 +260,75 @@ def strip_top_components(mask: np.ndarray, strip_top_px: int) -> np.ndarray:
     return cleaned
 
 
+def _slice_horizontal_patch(
+    strip_sub: np.ndarray,
+    strip_dark: np.ndarray,
+    cx0: int,
+    cx1: int,
+    label: str,
+    errors: list[str],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Slice a half-open [cx0, cx1) horizontal patch and validate it contains active pixels."""
+    if cx0 >= cx1:
+        errors.append(f"{label}: empty horizontal span [{cx0}, {cx1})")
+        return None
+    patch_mask = strip_dark[:, cx0:cx1]
+    if not np.any(patch_mask):
+        errors.append(f"{label}: empty patch (no active pixels)")
+        return None
+    return patch_mask, strip_sub[:, cx0:cx1]
+
+
 def _extract_strip_frames(
     gray: np.ndarray,
     threshold: int,
     strip: dict[str, Any],
-) -> tuple[list[tuple[np.ndarray, np.ndarray]], int]:
-    """Return list of (binary_mask, gray_crop) pairs and expected frame count for a strip."""
-    x0, y0, x1, y1 = strip["box"]
-    strip_top = int(strip.get("strip_top_px", 0))
+    errors: list[str],
+) -> tuple[list[tuple[np.ndarray, np.ndarray]], int, bool]:
+    """Extract (binary_mask, gray_crop) patches for a strip.
+
+    Bounds convention:
+    - ``strip["box"]``, dict ``entry["box"]``, and ``exclude`` rects use half-open ``[x0, y0, x1, y1]``.
+    - Legacy 1D ``explicit_frames`` entries ``[fx0, fx1]`` and auto-detected spans use inclusive columns.
+    Returns ``(patches, expected_frames, box_valid)``.
+    """
+    state = strip["state"]
     expected = int(strip.get("expected_frames", 4))
+    strip_top = int(strip.get("strip_top_px", 0))
     explicit = strip.get("explicit_frames")
 
-    sub = gray[y0:y1, x0:x1]
-    dark = strip_top_components(sub < threshold, strip_top)
+    gh, gw = gray.shape
+    raw_x0, raw_y0, raw_x1, raw_y1 = strip["box"]
+    x0, x1 = max(0, raw_x0), min(gw, raw_x1)
+    y0, y1 = max(0, raw_y0), min(gh, raw_y1)
+    if raw_x1 <= raw_x0 or raw_y1 <= raw_y0 or x0 >= x1 or y0 >= y1:
+        errors.append(f"{state}: invalid or out-of-bounds strip box {strip['box']}")
+        return [], expected, False
+
+    sub: np.ndarray | None = None
+    dark: np.ndarray | None = None
+
+    def _ensure_strip_dark() -> tuple[np.ndarray, np.ndarray]:
+        nonlocal sub, dark
+        if sub is None or dark is None:
+            sub = gray[y0:y1, x0:x1]
+            dark = strip_top_components(sub < threshold, strip_top)
+        return sub, dark
 
     patches: list[tuple[np.ndarray, np.ndarray]] = []
     if explicit:
-        gh, gw = gray.shape
-        for entry in explicit:
+        for idx, entry in enumerate(explicit):
+            label = f"{state} frame #{idx + 1}"
             if isinstance(entry, dict):
-                raw_x0, raw_y0, raw_x1, raw_y1 = entry["box"]
-                fx0, fx1 = max(0, raw_x0), min(gw, raw_x1)
-                fy0, fy1 = max(0, raw_y0), min(gh, raw_y1)
+                raw_fx0, raw_fy0, raw_fx1, raw_fy1 = entry["box"]
+                fx0, fx1 = max(0, raw_fx0), min(gw, raw_fx1)
+                fy0, fy1 = max(0, raw_fy0), min(gh, raw_fy1)
+                if raw_fx1 <= raw_fx0 or raw_fy1 <= raw_fy0 or fx0 >= fx1 or fy0 >= fy1:
+                    errors.append(f"{label}: invalid or out-of-bounds frame box {entry['box']}")
+                    continue
                 crop_gray = gray[fy0:fy1, fx0:fx1].copy()
                 crop_mask = crop_gray < threshold
-                if strip_top > 0:
-                    crop_mask = strip_top_components(crop_mask, max(0, (y0 + strip_top) - fy0))
+                # Apply exclude rects before component stripping so neighboring props cannot bridge
                 for ex0, ey0, ex1, ey1 in entry.get("exclude", []):
                     rx0 = max(0, ex0 - fx0)
                     ry0 = max(0, ey0 - fy0)
@@ -268,25 +337,45 @@ def _extract_strip_frames(
                     if rx0 < rx1 and ry0 < ry1:
                         crop_mask[ry0:ry1, rx0:rx1] = False
                         crop_gray[ry0:ry1, rx0:rx1] = 255
+                if strip_top > 0:
+                    crop_mask = strip_top_components(crop_mask, max(0, (y0 + strip_top) - fy0))
+                if not np.any(crop_mask):
+                    errors.append(f"{label}: empty patch (no active pixels)")
+                    continue
                 patches.append((crop_mask, crop_gray))
             else:
                 fx0, fx1 = entry
+                strip_sub, strip_dark = _ensure_strip_dark()
                 cx0 = max(0, fx0 - x0)
-                cx1 = min(dark.shape[1], fx1 - x0 + 1)
-                patches.append((dark[:, cx0:cx1], sub[:, cx0:cx1]))
-        return patches, expected
+                cx1 = min(strip_dark.shape[1], fx1 - x0 + 1)
+                if fx1 < fx0 or fx1 < x0 or fx0 >= x1 or cx0 >= cx1:
+                    errors.append(f"{label}: invalid or out-of-bounds frame span {list(entry)}")
+                    continue
+                patch = _slice_horizontal_patch(strip_sub, strip_dark, cx0, cx1, label, errors)
+                if patch is not None:
+                    patches.append(patch)
+        return patches, expected, True
 
+    strip_sub, strip_dark = _ensure_strip_dark()
     spans = find_frame_spans(
-        dark,
+        strip_dark,
         expected_frames=expected,
         gap_tolerance=int(strip.get("gap_tolerance", 4)),
         min_width=int(strip.get("min_width", 12)),
+        allow_uniform_split=bool(strip.get("allow_uniform_split", False)),
     )
-    for sx0, sx1 in spans:
-        cx0 = max(0, sx0)
-        cx1 = min(dark.shape[1], sx1 + 1)
-        patches.append((dark[:, cx0:cx1], sub[:, cx0:cx1]))
-    return patches, expected
+    for idx, (sx0, sx1) in enumerate(spans):
+        patch = _slice_horizontal_patch(
+            strip_sub,
+            strip_dark,
+            max(0, sx0),
+            min(strip_dark.shape[1], sx1 + 1),
+            f"{state} frame #{idx + 1}",
+            errors,
+        )
+        if patch is not None:
+            patches.append(patch)
+    return patches, expected, True
 
 
 def extract_sheet(
@@ -295,26 +384,38 @@ def extract_sheet(
     output_pet_path: Path,
     preview_html_path: Path | None = None,
 ) -> dict[str, Any]:
-    """Extract, standardize, and export all mapped strips from a sprite reference sheet."""
+    """Extract, standardize, and export all mapped strips from a sprite reference sheet.
+
+    Writes LF-terminated JSON to ``output_pet_path`` and optional HTML preview to ``preview_html_path``.
+    """
     gray = load_grayscale_over_white(image_path)
     sheet_map = json.loads(map_path.read_text(encoding="utf-8"))
     threshold = int(sheet_map.get("dark_threshold", 155))
 
     states_out: dict[str, Any] = {}
+    seen_states: set[str] = set()
     errors: list[str] = []
     preview_sections: list[str] = []
 
     for strip in sheet_map["strips"]:
         state = strip["state"]
-        patches, expected = _extract_strip_frames(gray, threshold, strip)
+        if state in seen_states:
+            errors.append(f"duplicate state '{state}' in strips")
+            continue
+        seen_states.add(state)
 
-        if len(patches) != expected:
+        patches, expected, box_valid = _extract_strip_frames(gray, threshold, strip, errors)
+        if box_valid and len(patches) != expected:
             errors.append(f"{state}: expected {expected} frames, extracted {len(patches)}")
 
         frames: list[list[str]] = []
         frame_cards_html: list[str] = []
         for idx, (frame_mask, crop_gray) in enumerate(patches):
-            std_frame = standardize_frame(frame_mask, target_w=32, target_h=24)
+            std_frame = standardize_frame(
+                frame_mask, target_w=SPRITE_WIDTH, target_h=SPRITE_HEIGHT
+            )
+            if np.any(frame_mask) and not any("#" in row for row in std_frame):
+                errors.append(f"{state} frame #{idx + 1}: standardized frame collapsed to empty")
             frames.append(std_frame)
 
             if preview_html_path is not None:
@@ -336,32 +437,35 @@ def extract_sheet(
                 "loop": strip.get("loop", True),
                 "frames": frames,
             }
-        preview_sections.append(
-            f"<section><h3>{html.escape(state)} ({len(frames)}/{expected})</h3>"
-            f'<div class="row">{"".join(frame_cards_html)}</div></section>'
-        )
+        if preview_html_path is not None:
+            preview_sections.append(
+                f"<section><h3>{html.escape(state)} ({len(frames)}/{expected})</h3>"
+                f'<div class="row">{"".join(frame_cards_html)}</div></section>'
+            )
+
+    if "idle" not in states_out:
+        errors.append("missing required 'idle' state")
 
     pet_json = {
         "id": sheet_map["id"],
         "name": sheet_map["name"],
         "species": sheet_map["species"],
         "version": 1,
-        "frameWidth": 32,
-        "frameHeight": 24,
+        "frameWidth": SPRITE_WIDTH,
+        "frameHeight": SPRITE_HEIGHT,
         "anchor": "bottom-center",
         "bubbleOffset": sheet_map.get("bubbleOffset", {"dx": 18, "dy": -9}),
         "states": states_out,
     }
 
     output_pet_path.parent.mkdir(parents=True, exist_ok=True)
-    output_pet_path.write_text(json.dumps(pet_json, indent=2) + "\n", encoding="utf-8")
+    with output_pet_path.open("w", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(pet_json, indent=2) + "\n")
 
     if preview_html_path is not None:
         preview_html_path.parent.mkdir(parents=True, exist_ok=True)
-        preview_html_path.write_text(
-            _render_preview_html(pet_json["name"], errors, preview_sections),
-            encoding="utf-8",
-        )
+        with preview_html_path.open("w", encoding="utf-8", newline="\n") as f:
+            f.write(_render_preview_html(pet_json["name"], errors, preview_sections))
 
     return {"states": len(states_out), "errors": errors}
 
@@ -376,6 +480,8 @@ def main() -> None:
 
     report = extract_sheet(args.image, args.map, args.out, args.preview)
     print(json.dumps(report))
+    if report["errors"]:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
