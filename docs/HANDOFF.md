@@ -1,9 +1,9 @@
 # PetCode — Documento de Handoff / Continuidade
 
-**Última atualização**: 2026-12-01  
+**Última atualização**: 2026-12-02  
 **Pasta do projeto**: `D:\Nova pasta` *(originalmente `D:\PetCode`)*  
-**Branch / Worktree**: `feat/subproject-1` em `.worktrees/subproject1`  
-**Fase atual**: Subprojeto 1 concluído e validado — pronto para integração e início do **Subprojeto 2 (Núcleo Agêntico)**
+**Branch / Worktree**: `master` *(Subprojetos 1 e 2 integrados)*  
+**Fase atual**: Subprojeto 2 concluído e validado (Núcleo Agêntico, Skills, OAuth/Bridges Oficiais, Tools e `/compact` / `/resume`)
 
 ---
 
@@ -35,8 +35,15 @@
 - [x] Task 7: Parser de comandos + simulador `/sim`
 - [x] Task 8: Ink TUI Layout A (`src/tui/`) + `src/index.ts` + verificação completa (`126` testes Bun + `21` testes Python + `tsc --noEmit` + smoke CLI)
 
-### Subprojeto 2 — Núcleo Agêntico & Ferramentas
-- [ ] **PRÓXIMO PASSO EXATO**: Brainstorming & Spec do Subprojeto 2 (`src/agent/` + tools locais `read_file`/`write_file`/`edit_file`/`grep`/`glob`/`bash` + acoplamento real ao `AgentEventBus` + `/compact` ligado ao `/bath` + geração real via LLM do `.md` de exaustão + `/resume <handoff.md>`)
+### Subprojeto 2 — Núcleo Agêntico, Skills, Ferramentas & OAuth Oficial
+- [x] Spec e plano commitados (`2026-12-02-petcode-subproject2-agent-core-design.md`)
+- [x] Task 1: Contratos de `HandoffAgentSummary`, parser `/resume` e `findLatestHandoffReport`
+- [x] Task 2: Sistema de Skills (`src/skills/`) descobrindo `~/.agents/skills` (90+ skills) + `.agents/skills` + `$skill`
+- [x] Task 3: Tools locais (`read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash`, `load_skill`) + guarda de shell destrutivo
+- [x] Task 4: Cofre `~/.petcode/auth.json` + `~/.petcode/settings.json` + OAuth 2.0 PKCE loopback + status CLI oficial
+- [x] Task 5: Provedores SSE (`anthropic-api`, `openai-api`, `google-oauth`) + bridges oficiais (`claude-cli`, `codex-cli`)
+- [x] Task 6: `AgentRuntime`, compactação `/bath`/`/compact`, handoff LLM + fallback offline e `/resume`
+- [x] Task 7: TUI integrada (`App.tsx`, `CommandInput.tsx`, `autocomplete.ts`, `command-parser.ts`, `src/index.ts`)
 
-### Subprojeto 3 — Adaptadores Multi-API & OAuth
-- [ ] Brainstorming & Spec do Subprojeto 3 (`src/providers/`: OpenCode, Claude/Anthropic, OpenAI/ChatGPT, Google/OAuth oficial)
+### Subprojeto 3 — Ecossistema Adicional *(Próxima Etapa Opcional)*
+- [ ] Adaptador OpenCode Server/ACP e Gemini CLI oficial + refinamentos extras de UX

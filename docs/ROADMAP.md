@@ -29,26 +29,24 @@ Este documento registra a decomposição do projeto **PetCode** em **3 subprojet
   3. `src/pet-engine/`: compositor `Framebuffer48x36`, renderizador `HalfBlock` monocromático, `PetStateMachine` (4 níveis de prioridade + autonomia ociosa), `NeedsManager` (Energia via timer `/config`, Fome via `/feed`/tamanho do prompt, Higiene via `/bath`/`/compact`, Hidratação, Humor, Saúde), `ExhaustionMonitor` (alerta aos `85%` de tokens ou `0%` de energia com geração de relatório `.md` detalhado para retomada) e persistência atômica em `.petcode/`.
   4. `src/tui/`: shell Ink Layout A + comandos slash + `/sim` para simular todos os eventos de agente ao vivo.
 - **Spec**: [`docs/superpowers/specs/2026-11-30-petcode-subproject1-sprites-pet-engine-design.md`](superpowers/specs/2026-11-30-petcode-subproject1-sprites-pet-engine-design.md)
-- **Plano**: [`docs/superpowers/plans/2026-11-30-petcode-subproject1-implementation.md`](superpowers/plans/2026-11-30-petcode-subproject1-implementation.md)
+- **Plano**: [`docs/superpowers/plans/2026-11-30-petcode-subproject1-implementation.md`](superpowers/specs/2026-11-30-petcode-subproject1-implementation.md)
 - **Status**: `[x] Brainstorming concluído` → `[x] Spec aprovada` → `[x] Plano escrito` → `[x] Execução & Testes (Tasks 1–8)`
 
-### Subprojeto 2 — Núcleo Agêntico & Ferramentas de Código *(Próxima Etapa)*
+### Subprojeto 2 — Núcleo Agêntico, Skills, Ferramentas & OAuth Oficial *(Concluído)*
 - **Pré-requisito**: Subprojeto 1 concluído e testado.
-- **Escopo**:
-  1. `src/agent/`: loop agêntico completo (streaming de reasoning/thinking, tool calling, aprovações de escrita/execução).
-  2. Ferramentas locais: `read_file`, `write_file`, `edit_file`, `grep`/`glob`, `bash`/PowerShell.
-  3. Acoplamento real ao `AgentEventBus`: `thinking` → nuvem `...`, `read_file`/`grep` → `LER` (livro), `edit_file`/`write_file` → `ESCREVER` (caderno), `bash` → `EXERCÍCIO`, falha repetida → `DOENTE`, susto → `ASSUSTADO`, conclusão → `FELIZ`.
-  4. Integração real do `/bath` com `/compact` de histórico e geração real via LLM do relatório `.md` de exaustão/energia + comando `/resume <handoff.md>`.
-- **Status**: `[ ] Pronto para iniciar (Brainstorming & Spec)`
+- **Escopo entregue**:
+  1. `src/agent/`: `AgentRuntime`, loop agêntico multi-turno com streaming SSE, tool calling e aprovações inline `[S/n]` para comandos destrutivos.
+  2. `src/skills/`: loader *progressive disclosure* para `SKILL.md` (`.agents/skills`, `~/.agents/skills`, `.claude/skills`, `.codex/skills`, `.petcode/skills`) e invocação `$skill` / `/skill` / `/skills`.
+  3. `src/tools/`: `read_file`, `write_file`, `edit_file`, `glob`, `grep`, `bash` (PowerShell/POSIX) e `load_skill` + guarda de segurança (`safety.ts`).
+  4. `src/auth/` & `src/providers/`: cofre isolado `~/.petcode/auth.json`, Google OAuth 2.0 PKCE via loopback no navegador, API Keys (Anthropic/OpenAI/Gemini) e bridges oficiais para CLI (`claude -p --output-format stream-json` e `codex exec --json`).
+  5. Integração real do `/bath` (`/compact`) para compactação LLM, resumo LLM no `.md` de exaustão e retomada com `/resume`.
+- **Spec**: [`docs/superpowers/specs/2026-12-02-petcode-subproject2-agent-core-design.md`](superpowers/specs/2026-12-02-petcode-subproject2-agent-core-design.md)
+- **Plano**: [`docs/superpowers/plans/2026-12-02-petcode-subproject2-implementation.md`](superpowers/specs/2026-12-02-petcode-subproject2-implementation.md)
+- **Status**: `[x] Brainstorming concluído` → `[x] Spec aprovada` → `[x] Plano escrito` → `[x] Execução & Testes (Tasks 1–7)`
 
-### Subprojeto 3 — Adaptadores Multi-Provedor & OAuth *(Planejado)*
+### Subprojeto 3 — Ecossistema Adicional *(Próxima Etapa Opcional)*
 - **Pré-requisito**: Subprojeto 2 concluído e testado.
-- **Escopo**:
-  1. `src/providers/`: interface única `AgentProvider` (streaming, contagem de tokens, suporte a tools, troca em runtime via `/provider`).
-  2. Adaptadores planejados via APIs/SDKs/CLIs oficiais:
-     - **OpenCode** (Server HTTP / SDK / ACP)
-     - **Anthropic / Claude** (API oficial / Claude Code SDK)
-     - **OpenAI / ChatGPT / Codex** (Responses/Chat API oficial / Codex CLI)
-     - **Google / Gemini / Antigravity** (API oficial / fluxo Google OAuth configurado com credenciais oficiais do usuário ou CLI oficial suportada, sem burlar controles de acesso)
-  3. Gerenciador seguro de credenciais e fluxo `/login` / `/config` por provedor.
-- **Status**: `[ ] Aguardando Subprojeto 2`
+- **Escopo planejado**:
+  1. Adaptadores adicionais: **OpenCode** (Server HTTP / SDK / ACP) e **Gemini CLI**.
+  2. Refinamentos de orçamento/telemetria por provedor e fluxo `/config`.
+- **Status**: `[ ] Pronto para planejamento quando desejado`
