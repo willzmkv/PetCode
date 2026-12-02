@@ -334,4 +334,18 @@ describe('sprite-loader', () => {
       }
     }
   });
+
+  it('resolves default assets relative to package install dir even when process.cwd() is elsewhere', async () => {
+    const prevCwd = process.cwd();
+    const emptyDir = await mkdtemp(join(tmpdir(), 'petcode-other-cwd-'));
+    try {
+      process.chdir(emptyDir);
+      const asset = await loadPetAsset('snoopy');
+      expect(asset.id).toBe('snoopy');
+      expect(asset.name).toBe('Snoopy');
+    } finally {
+      process.chdir(prevCwd);
+      await rm(emptyDir, { recursive: true, force: true });
+    }
+  });
 });

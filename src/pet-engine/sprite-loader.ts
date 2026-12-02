@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { z } from 'zod';
 import {
   PetAssetSchema,
@@ -137,10 +138,12 @@ export function resolveStateAnimation(asset: PetAsset, state: PetStateName): Pet
   return asset.states.idle ?? EMERGENCY_PET.states.idle;
 }
 
+export const DEFAULT_PETS_DIR = fileURLToPath(new URL('../../assets/pets', import.meta.url));
+
 /** Load and validate a pet asset JSON file from the given pets directory. */
 export async function loadPetAsset(
   petId: PetSpeciesId,
-  petsDir: string = join(process.cwd(), 'assets', 'pets')
+  petsDir: string = DEFAULT_PETS_DIR
 ): Promise<PetAsset> {
   const filePath = join(petsDir, `${petId}.pet.json`);
   let content: string;

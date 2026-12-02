@@ -3,6 +3,10 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "bin": {
+    "pet": "src/index.ts",
+    "petcode": "src/index.ts"
+  },
   "scripts": {
     "start": "bun run src/index.ts",
     "test": "bun test",

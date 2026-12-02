@@ -639,4 +639,23 @@ describe('TUI Layout A', () => {
     stdin.write('/quit\r');
     await flushEffects();
   });
+
+  it('prints version and help when main is invoked with --version or --help', async () => {
+    const { main } = await import('../src/index');
+    const origLog = console.log;
+    const printed: string[] = [];
+    console.log = (...args: unknown[]) => {
+      printed.push(args.map((a) => String(a)).join(' '));
+    };
+    try {
+      await main(['--version']);
+      await main(['--help']);
+    } finally {
+      console.log = origLog;
+    }
+
+    expect(printed[0]).toContain('petcode 0.1.0');
+    expect(printed[1]).toContain('Uso:');
+    expect(printed[1]).toContain('pet            Inicia a TUI interativa');
+  });
 });

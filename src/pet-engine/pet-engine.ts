@@ -7,7 +7,12 @@ import { renderHalfBlocks } from './halfblock-renderer';
 import { writeHandoffReport } from './handoff-writer';
 import { NeedsManager } from './needs-manager';
 import type { OverlaySubMode } from './overlays';
-import { EMERGENCY_PET, loadPetAsset, resolveStateAnimation } from './sprite-loader';
+import {
+  DEFAULT_PETS_DIR,
+  EMERGENCY_PET,
+  loadPetAsset,
+  resolveStateAnimation,
+} from './sprite-loader';
 import { PetStateMachine } from './state-machine';
 import { PetStorage } from './storage';
 
@@ -91,7 +96,7 @@ export class PetEngine {
   private lastPersistMs = 0;
 
   constructor(options: PetEngineOptions = {}) {
-    this.petsDir = options.petsDir ?? join(process.cwd(), 'assets', 'pets');
+    this.petsDir = options.petsDir ?? DEFAULT_PETS_DIR;
     this.storage = new PetStorage(options.storageDir);
     this.now = options.now ?? (() => Date.now());
     this.onWarning = options.onWarning;
