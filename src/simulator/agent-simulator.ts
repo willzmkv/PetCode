@@ -1,4 +1,21 @@
+import { DEFAULT_CONFIG } from '../contracts/config';
 import type { AgentEvent } from '../contracts/events';
+
+/** Canonical list of supported `/sim` subcommands. */
+export const SIM_SUBCOMMANDS = [
+  'thinking',
+  'idea',
+  'read',
+  'write',
+  'exec',
+  'error',
+  'done',
+  'tokens',
+  'energy',
+  'workflow',
+] as const;
+
+const MIN_TOKEN_BUDGET = 1000;
 
 /** Execution callbacks and settings injected into the Subproject 1 agent event simulator. */
 export interface SimContext {
@@ -6,10 +23,30 @@ export interface SimContext {
   log: (message: string) => void;
   tokenBudget: number;
   setEnergyPct?: (pct: number) => void;
-  sleep?: (ms: number) => Promise<void>;
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  signal?: AbortSignal;
 }
 
-const wait = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const wait = (ms: number, signal?: AbortSignal): Promise<void> =>
+  new Promise((resolve) => {
+    if (signal?.aborted) {
+      resolve();
+      return;
+    }
+
+    const onAbort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    };
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 
 function parseOptionalPct(raw: string | undefined, defaultPct: number): number | null {
   if (raw === undefined) return defaultPct;
@@ -18,6 +55,41 @@ function parseOptionalPct(raw: string | undefined, defaultPct: number): number |
   const parsed = Number(trimmed);
   if (!Number.isFinite(parsed)) return null;
   return Math.max(0, Math.min(100, parsed));
+}
+
+async function runWorkflow(
+  ctx: SimContext,
+  delay: (ms: number, signal?: AbortSignal) => Promise<void>
+): Promise<void> {
+  const steps: Array<{ event: AgentEvent; delayAfterMs?: number }> = [
+    { event: { type: 'thinking_start' }, delayAfterMs: 1200 },
+    { event: { type: 'tool_read', target: 'src/contracts/pet.ts' }, delayAfterMs: 1200 },
+    { event: { type: 'tool_write', target: 'src/pet-engine/pet-engine.ts' }, delayAfterMs: 1200 },
+    { event: { type: 'tool_exec', command: 'bun test' }, delayAfterMs: 1000 },
+    { event: { type: 'task_done', success: true } },
+  ];
+
+  if (ctx.signal?.aborted) return;
+  ctx.log('[sim] Iniciando fluxo completo simulado...');
+
+  for (const step of steps) {
+    if (ctx.signal?.aborted) return;
+    ctx.emitEvent(step.event);
+
+    if (step.delayAfterMs !== undefined) {
+      if (ctx.signal?.aborted) return;
+      try {
+        await delay(step.delayAfterMs, ctx.signal);
+      } catch (err) {
+        if (ctx.signal?.aborted) return;
+        throw err;
+      }
+      if (ctx.signal?.aborted) return;
+    }
+  }
+
+  if (ctx.signal?.aborted) return;
+  ctx.log('[sim] Fluxo completo finalizado!');
 }
 
 /**
@@ -29,6 +101,8 @@ export async function runSimCommand(
   args: string[],
   ctx: SimContext
 ): Promise<void> {
+  if (ctx.signal?.aborted) return;
+
   const cmd = subcommand.trim().toLowerCase();
 
   switch (cmd) {
@@ -67,7 +141,7 @@ export async function runSimCommand(
       break;
     }
     case 'done': {
-      const isFail = args[0]?.toLowerCase() === 'fail';
+      const isFail = args[0]?.trim().toLowerCase() === 'fail';
       const success = !isFail;
       const summaryArgs = isFail ? args.slice(1) : args;
       const summary =
@@ -87,8 +161,8 @@ export async function runSimCommand(
         return;
       }
       const safeBudget = Math.max(
-        1000,
-        Number.isFinite(ctx.tokenBudget) ? Math.round(ctx.tokenBudget) : 200_000
+        MIN_TOKEN_BUDGET,
+        Number.isFinite(ctx.tokenBudget) ? Math.round(ctx.tokenBudget) : DEFAULT_CONFIG.tokenBudget
       );
       const used = Math.round((pct / 100) * safeBudget);
       ctx.emitEvent({ type: 'token_usage', tokensUsed: used });
@@ -101,25 +175,17 @@ export async function runSimCommand(
         ctx.log(`[sim] Percentual de energia inválido: "${args[0]}". Use um número entre 0 e 100.`);
         return;
       }
-      ctx.setEnergyPct?.(pct);
+      if (!ctx.setEnergyPct) {
+        ctx.log('[sim] Ajuste de energia indisponível neste contexto.');
+        return;
+      }
+      ctx.setEnergyPct(pct);
       ctx.log(`[sim] Energia ajustada para ${pct}%`);
       break;
     }
-    case 'workflow': {
-      const delay = ctx.sleep ?? wait;
-      ctx.log('[sim] Iniciando fluxo completo simulado...');
-      ctx.emitEvent({ type: 'thinking_start' });
-      await delay(1200);
-      ctx.emitEvent({ type: 'tool_read', target: 'src/contracts/pet.ts' });
-      await delay(1200);
-      ctx.emitEvent({ type: 'tool_write', target: 'src/pet-engine/pet-engine.ts' });
-      await delay(1200);
-      ctx.emitEvent({ type: 'tool_exec', command: 'bun test' });
-      await delay(1000);
-      ctx.emitEvent({ type: 'task_done', success: true });
-      ctx.log('[sim] Fluxo completo finalizado!');
+    case 'workflow':
+      await runWorkflow(ctx, ctx.sleep ?? wait);
       break;
-    }
     default:
       ctx.log(`[sim] Subcomando desconhecido: ${subcommand}`);
   }

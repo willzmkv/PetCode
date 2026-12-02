@@ -1,8 +1,23 @@
 import { describe, expect, it } from 'bun:test';
 import type { AgentEvent } from '../src/contracts/events';
-import { runSimCommand } from '../src/simulator/agent-simulator';
+import { SIM_SUBCOMMANDS, runSimCommand } from '../src/simulator/agent-simulator';
 
 describe('agent-simulator', () => {
+  it('exports the canonical SIM_SUBCOMMANDS list', () => {
+    expect([...SIM_SUBCOMMANDS]).toEqual([
+      'thinking',
+      'idea',
+      'read',
+      'write',
+      'exec',
+      'error',
+      'done',
+      'tokens',
+      'energy',
+      'workflow',
+    ]);
+  });
+
   it('emits expected AgentEvents for thinking, read, write, error, and tokens', async () => {
     const events: AgentEvent[] = [];
     const logs: string[] = [];
@@ -33,6 +48,7 @@ describe('agent-simulator', () => {
     };
 
     await runSimCommand('THINKING', [], ctx);
+    await runSimCommand('thinking', ['Revisando', 'parser'], ctx);
     await runSimCommand('idea', [], ctx);
     await runSimCommand('read', [], ctx);
     await runSimCommand('write', [], ctx);
@@ -40,11 +56,14 @@ describe('agent-simulator', () => {
     await runSimCommand('exec', ['bun', 'run', 'typecheck'], ctx);
     await runSimCommand('exec', [], ctx);
     await runSimCommand('error', [], ctx);
+    await runSimCommand('error', ['Timeout', 'na', 'rede'], ctx);
     await runSimCommand('done', [], ctx);
     await runSimCommand('done', ['fail'], ctx);
+    await runSimCommand('done', ['  FAIL  ', 'build broke'], ctx);
 
     expect(events).toEqual([
       { type: 'thinking_start', detail: 'Analisando codebase...' },
+      { type: 'thinking_start', detail: 'Revisando parser' },
       { type: 'thinking_idea' },
       { type: 'tool_read', target: 'src/index.ts' },
       { type: 'tool_write', target: 'src/app.ts' },
@@ -52,13 +71,15 @@ describe('agent-simulator', () => {
       { type: 'tool_exec', command: 'bun run typecheck' },
       { type: 'tool_exec', command: 'bun test' },
       { type: 'tool_result', ok: false, summary: 'Falha simulada' },
+      { type: 'tool_result', ok: false, summary: 'Timeout na rede' },
       { type: 'task_done', success: true, summary: 'Tarefa concluída!' },
       { type: 'task_done', success: false, summary: 'Tarefa falhou!' },
+      { type: 'task_done', success: false, summary: 'build broke' },
     ]);
-    expect(logs).toHaveLength(10);
+    expect(logs).toHaveLength(13);
   });
 
-  it('handles tokens defaults, clamping, safe tokenBudget guard, and rejects invalid numeric args without NaN', async () => {
+  it('handles tokens defaults, clamping, safe tokenBudget floor, and rejects invalid numeric args without NaN', async () => {
     const events: AgentEvent[] = [];
     const logs: string[] = [];
 
@@ -72,7 +93,7 @@ describe('agent-simulator', () => {
       log: (m) => logs.push(m),
       tokenBudget: Number.NaN,
     });
-    await runSimCommand('tokens', ['-20'], {
+    await runSimCommand('tokens', ['50'], {
       emitEvent: (e) => events.push(e),
       log: (m) => logs.push(m),
       tokenBudget: 500,
@@ -81,10 +102,10 @@ describe('agent-simulator', () => {
     expect(events).toEqual([
       { type: 'token_usage', tokensUsed: 85_000 },
       { type: 'token_usage', tokensUsed: 200_000 },
-      { type: 'token_usage', tokensUsed: 0 },
+      { type: 'token_usage', tokensUsed: 500 },
     ]);
 
-    for (const invalid of ['abc', 'NaN', 'Infinity', '']) {
+    for (const invalid of ['abc', 'NaN', 'Infinity', '', '   ']) {
       const badEvents: AgentEvent[] = [];
       const badLogs: string[] = [];
       await runSimCommand('tokens', [invalid], {
@@ -98,7 +119,7 @@ describe('agent-simulator', () => {
     }
   });
 
-  it('handles energy simulation and rejects invalid numeric args without calling setEnergyPct with NaN', async () => {
+  it('handles energy simulation, guards missing setEnergyPct, and rejects invalid numeric args without NaN', async () => {
     const energyValues: number[] = [];
     const logs: string[] = [];
 
@@ -114,6 +135,12 @@ describe('agent-simulator', () => {
       tokenBudget: 200_000,
       setEnergyPct: (pct) => energyValues.push(pct),
     });
+    await runSimCommand('energy', ['-10'], {
+      emitEvent: () => {},
+      log: (m) => logs.push(m),
+      tokenBudget: 200_000,
+      setEnergyPct: (pct) => energyValues.push(pct),
+    });
     await runSimCommand('energy', ['150'], {
       emitEvent: () => {},
       log: (m) => logs.push(m),
@@ -121,9 +148,26 @@ describe('agent-simulator', () => {
       setEnergyPct: (pct) => energyValues.push(pct),
     });
 
-    expect(energyValues).toEqual([0, 42, 100]);
+    expect(energyValues).toEqual([0, 42, 0, 100]);
 
-    for (const invalid of ['xyz', 'NaN', 'Infinity', '']) {
+    const missingCbLogs: string[] = [];
+    await runSimCommand('energy', ['50'], {
+      emitEvent: () => {},
+      log: (m) => missingCbLogs.push(m),
+      tokenBudget: 200_000,
+    });
+    expect(missingCbLogs).toEqual(['[sim] Ajuste de energia indisponível neste contexto.']);
+
+    const invalidMissingCbLogs: string[] = [];
+    await runSimCommand('energy', ['abc'], {
+      emitEvent: () => {},
+      log: (m) => invalidMissingCbLogs.push(m),
+      tokenBudget: 200_000,
+    });
+    expect(invalidMissingCbLogs).toHaveLength(1);
+    expect(invalidMissingCbLogs[0].toLowerCase()).toContain('inválid');
+
+    for (const invalid of ['xyz', 'NaN', 'Infinity', '', '   ']) {
       const badValues: number[] = [];
       const badLogs: string[] = [];
       await runSimCommand('energy', [invalid], {
@@ -171,5 +215,38 @@ describe('agent-simulator', () => {
     });
     expect(unknownEvents).toEqual([]);
     expect(unknownLogs).toEqual(['[sim] Subcomando desconhecido: nope']);
+  });
+
+  it('cancels workflow immediately via AbortSignal and emits no subsequent events', async () => {
+    const controller = new AbortController();
+    const events: AgentEvent[] = [];
+    const logs: string[] = [];
+
+    const startMs = Date.now();
+    const workflowPromise = runSimCommand('workflow', [], {
+      emitEvent: (e) => events.push(e),
+      log: (m) => logs.push(m),
+      tokenBudget: 200_000,
+      signal: controller.signal,
+    });
+
+    setTimeout(() => controller.abort(), 15);
+    await workflowPromise;
+    const elapsedMs = Date.now() - startMs;
+
+    expect(elapsedMs).toBeLessThan(300);
+    expect(events).toEqual([{ type: 'thinking_start' }]);
+    expect(logs).toEqual(['[sim] Iniciando fluxo completo simulado...']);
+
+    const preAbortedEvents: AgentEvent[] = [];
+    const preAbortedLogs: string[] = [];
+    await runSimCommand('workflow', [], {
+      emitEvent: (e) => preAbortedEvents.push(e),
+      log: (m) => preAbortedLogs.push(m),
+      tokenBudget: 200_000,
+      signal: controller.signal,
+    });
+    expect(preAbortedEvents).toEqual([]);
+    expect(preAbortedLogs).toEqual([]);
   });
 });

@@ -13,6 +13,38 @@ describe('command-parser', () => {
     }
   });
 
+  it('preserves multiline and internal spacing in /feed and allows raw text quotes in /feed and prompts', () => {
+    const feedCmd = parseCommandInput('/feed   linha1\n  linha2   @src/a.ts');
+    expect(feedCmd).toEqual({
+      kind: 'care',
+      action: {
+        type: 'feed',
+        charCount: 27,
+        attachedFiles: 1,
+        label: 'linha1\n  linha2   @src/a.ts',
+      },
+    });
+
+    const unclosedQuoteFeed = parseCommandInput('/feed revisar "aspas abertas @src/a.ts');
+    expect(unclosedQuoteFeed).toEqual({
+      kind: 'care',
+      action: {
+        type: 'feed',
+        charCount: 32,
+        attachedFiles: 1,
+        label: 'revisar "aspas abertas @src/a.ts',
+      },
+    });
+
+    const unclosedQuotePrompt = parseCommandInput('Corrigir "aspas abertas em @src/index.ts');
+    expect(unclosedQuotePrompt).toEqual({
+      kind: 'prompt',
+      text: 'Corrigir "aspas abertas em @src/index.ts',
+      charCount: 40,
+      attachedFiles: 1,
+    });
+  });
+
   it('parses /config key=value overrides', () => {
     const cmd = parseCommandInput('/config workHours=6 tokenBudget=100000 exhaustionPct=80');
     expect(cmd.kind).toBe('care');
@@ -69,9 +101,30 @@ describe('command-parser', () => {
     expect(parseCommandInput('/EXIT')).toEqual({ kind: 'meta', command: 'quit' });
   });
 
-  it('returns error for blank, whitespace-only, or unknown slash commands', () => {
+  it('rejects extra arguments on zero-arg care and meta commands', () => {
+    const withTrailingArgs = [
+      '/water foo',
+      '/bath 1',
+      '/play extra',
+      '/pet now',
+      '/sleep later',
+      '/wake up',
+      '/heal please',
+      '/help me',
+      '/quit now',
+      '/exit 1',
+      '/status all',
+    ];
+
+    for (const input of withTrailingArgs) {
+      expect(parseCommandInput(input).kind).toBe('error');
+    }
+  });
+
+  it('returns error for blank, whitespace-only, bare slash, or unknown slash commands', () => {
     expect(parseCommandInput('').kind).toBe('error');
     expect(parseCommandInput('   \t\n  ').kind).toBe('error');
+    expect(parseCommandInput('/').kind).toBe('error');
 
     const unknown = parseCommandInput('/desconhecido foo');
     expect(unknown.kind).toBe('error');
@@ -114,6 +167,7 @@ describe('command-parser', () => {
     expect(parseCommandInput('/switch-pet').kind).toBe('error');
     expect(parseCommandInput('/switch-pet hamster').kind).toBe('error');
     expect(parseCommandInput('/switch-pet gato snoopy').kind).toBe('error');
+    expect(parseCommandInput('/switch-pet "gato').kind).toBe('error');
   });
 
   it('supports /config workMinutes, autonomySeconds, and fractional workHours within bounds', () => {
@@ -155,21 +209,29 @@ describe('command-parser', () => {
     });
   });
 
-  it('rejects /config validation errors cleanly instead of ignoring bad tokens', () => {
+  it('rejects /config validation errors, wrong key casing, and duplicate/conflicting keys', () => {
     const invalidInputs = [
       '/config',
       '/config workHours',
       '/config =8',
       '/config workHours=',
       '/config workHours=8=2',
+      '/config workHours="8',
       '/config invalidKey=10',
+      '/config workhours=8',
+      '/config TOKENBUDGET=10000',
       '/config workHours=8 invalidKey=10',
+      '/config workHours=8 workMinutes=30',
+      '/config workMinutes=30 workHours=8',
+      '/config tokenBudget=10000 tokenBudget=20000',
       '/config workHours=abc',
       '/config tokenBudget=NaN',
       '/config autonomySeconds=Infinity',
       '/config workHours=0',
       '/config workHours=-2',
       '/config workHours=0.001',
+      '/config workHours=0.01',
+      '/config workHours=24.001',
       '/config workHours=24.5',
       '/config workHours=25',
       '/config workMinutes=0',
@@ -191,12 +253,35 @@ describe('command-parser', () => {
     }
   });
 
-  it('validates /sim subcommand presence and normalizes subcommand casing without altering args', () => {
+  it('validates /sim subcommand presence, supports quoted/escaped paths, and rejects unclosed quotes', () => {
     expect(parseCommandInput('/sim').kind).toBe('error');
     expect(parseCommandInput('/SIM WRITE src/MyFile.ts')).toEqual({
       kind: 'sim',
       subcommand: 'write',
       args: ['src/MyFile.ts'],
     });
+    expect(parseCommandInput('/sim read "src/my file.ts"')).toEqual({
+      kind: 'sim',
+      subcommand: 'read',
+      args: ['src/my file.ts'],
+    });
+    expect(parseCommandInput("/sim write 'docs/My Notes.md'")).toEqual({
+      kind: 'sim',
+      subcommand: 'write',
+      args: ['docs/My Notes.md'],
+    });
+    expect(parseCommandInput('/sim exec "echo \\"hello world\\""')).toEqual({
+      kind: 'sim',
+      subcommand: 'exec',
+      args: ['echo "hello world"'],
+    });
+    expect(parseCommandInput('/sim read src/my\\ file.ts')).toEqual({
+      kind: 'sim',
+      subcommand: 'read',
+      args: ['src/my file.ts'],
+    });
+
+    expect(parseCommandInput('/sim read "src/my file.ts').kind).toBe('error');
+    expect(parseCommandInput("/sim write 'docs/My Notes.md").kind).toBe('error');
   });
 });
