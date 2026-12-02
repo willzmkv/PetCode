@@ -378,6 +378,7 @@ export class PetEngine {
               tokens: eng.needs.getTokens(),
               recentEvents: this.recentEvents,
               touchedFiles: [...this.touchedFiles],
+              ...(action.agentSummary ? { agentSummary: action.agentSummary } : {}),
               now: new Date(t),
             });
           } catch (err) {
@@ -429,6 +430,19 @@ export class PetEngine {
       this.emit();
       return storageWarning ? { warning: storageWarning } : {};
     });
+  }
+
+  /** Return storage directory path (contains `config.json`, `state.json`, and `handoffs/`). */
+  getStorageRootDir(): string {
+    return this.storage.rootDir;
+  }
+
+  /** Read-only snapshot of recent engine events and touched files for compaction/handoff fallback. */
+  getSessionTelemetry(): { recentEvents: string[]; touchedFiles: string[] } {
+    return {
+      recentEvents: [...this.recentEvents],
+      touchedFiles: [...this.touchedFiles],
+    };
   }
 
   /** Advance one 4-FPS tick (needs time progression, state machine step, and animation frame). */

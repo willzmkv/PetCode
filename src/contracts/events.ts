@@ -14,6 +14,17 @@ export type AgentEvent =
   | { type: 'prompt_submitted'; charCount: number; attachedFiles: number }
   | { type: 'critical_error'; message: string };
 
+export interface HandoffAgentSummary {
+  goal: string;
+  completed: string[];
+  decisions: string[];
+  nextSteps: string[];
+  provider?: string;
+  model?: string;
+  sessionId?: string;
+  generatedBy: 'llm' | 'fallback';
+}
+
 export type CareAction =
   | { type: 'feed'; charCount?: number; attachedFiles?: number; label?: string }
   | { type: 'water' }
@@ -25,7 +36,7 @@ export type CareAction =
   | { type: 'heal' }
   | { type: 'switch_pet'; petId: PetSpeciesId }
   | { type: 'update_config'; patch: Partial<PetCodeConfig> }
-  | { type: 'confirm_handoff'; accepted: boolean };
+  | { type: 'confirm_handoff'; accepted: boolean; agentSummary?: HandoffAgentSummary };
 
 export interface PetSnapshot {
   petId: PetSpeciesId;
