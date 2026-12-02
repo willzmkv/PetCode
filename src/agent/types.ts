@@ -50,6 +50,8 @@ export interface AgentRuntimeState {
   historyLength: number;
   skillsCount: number;
   enabledSkillsCount: number;
+  connectedProviders: Partial<Record<ProviderId, boolean>>;
+  hasAnyAuth: boolean;
 }
 
 export interface AgentRuntimeOptions {

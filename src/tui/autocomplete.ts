@@ -1,4 +1,4 @@
-import { DEFAULT_MODELS, PROVIDER_IDS } from '../auth/types';
+import { DEFAULT_MODELS, PROVIDER_IDS, type ProviderId } from '../auth/types';
 import { PET_SPECIES } from '../contracts/pet';
 import { SIM_SUBCOMMANDS } from '../simulator/agent-simulator';
 import type { SkillEntry } from '../skills/types';
@@ -345,9 +345,18 @@ function getSkillsCommandSuggestions(
   return [];
 }
 
+function formatConnectionBadge(
+  provider: ProviderId,
+  connectedProviders?: Partial<Record<ProviderId, boolean>>
+): string {
+  if (!connectedProviders || connectedProviders[provider] === undefined) return '';
+  return connectedProviders[provider] ? '[Conectado] ' : '[Desconectado] ';
+}
+
 function getAuthSuggestions(
   completedArgs: readonly string[],
-  activeToken: string
+  activeToken: string,
+  connectedProviders?: Partial<Record<ProviderId, boolean>>
 ): AutocompleteSuggestion[] {
   const subs = [
     { name: 'status', takesArgs: false, description: 'Exibir status de conexão e chaves' },
@@ -373,11 +382,12 @@ function getAuthSuggestions(
     return PROVIDER_IDS.filter((p) => p.includes(q)).map((provider) => {
       const immediate =
         sub === 'logout' || provider === 'claude-cli' || provider === 'codex-cli';
+      const badge = formatConnectionBadge(provider, connectedProviders);
       return {
         id: `auth-prov:${sub}:${provider}`,
         label: provider,
         insertText: immediate ? provider : `${provider} `,
-        description: PROVIDER_DESCRIPTIONS[provider],
+        description: `${badge}${PROVIDER_DESCRIPTIONS[provider]}`,
         category: 'arg',
         autoSubmitOnEnter: immediate,
       };
@@ -388,18 +398,23 @@ function getAuthSuggestions(
 
 function getModelSuggestions(
   completedArgs: readonly string[],
-  activeToken: string
+  activeToken: string,
+  connectedProviders?: Partial<Record<ProviderId, boolean>>
 ): AutocompleteSuggestion[] {
   if (completedArgs.length >= 1) return [];
   const q = activeToken.toLowerCase();
-  return MODEL_PRESETS.filter((p) => p.label.toLowerCase().includes(q)).map((p) => ({
-    id: `model:${p.label}`,
-    label: p.label,
-    insertText: p.label,
-    description: p.description,
-    category: 'arg',
-    autoSubmitOnEnter: true,
-  }));
+  return MODEL_PRESETS.filter((p) => p.label.toLowerCase().includes(q)).map((p) => {
+    const prov = p.label.split('/')[0] as ProviderId;
+    const badge = formatConnectionBadge(prov, connectedProviders);
+    return {
+      id: `model:${p.label}`,
+      label: p.label,
+      insertText: p.label,
+      description: `${badge}${p.description}`,
+      category: 'arg',
+      autoSubmitOnEnter: true,
+    };
+  });
 }
 
 function getResumeSuggestions(
@@ -424,7 +439,8 @@ function getResumeSuggestions(
 export function getAutocompleteSuggestions(
   input: string,
   workspaceFiles: readonly string[] = [],
-  skills: readonly SkillEntry[] = []
+  skills: readonly SkillEntry[] = [],
+  connectedProviders?: Partial<Record<ProviderId, boolean>>
 ): AutocompleteSuggestion[] {
   if (input.length === 0) return [];
 
@@ -471,10 +487,10 @@ export function getAutocompleteSuggestions(
     return getSkillsCommandSuggestions(completedArgs, activeToken, workspaceFiles, skills);
   }
   if (head === '/auth') {
-    return getAuthSuggestions(completedArgs, activeToken);
+    return getAuthSuggestions(completedArgs, activeToken, connectedProviders);
   }
   if (head === '/model') {
-    return getModelSuggestions(completedArgs, activeToken);
+    return getModelSuggestions(completedArgs, activeToken, connectedProviders);
   }
   if (head === '/resume') {
     return getResumeSuggestions(completedArgs, activeToken, workspaceFiles);

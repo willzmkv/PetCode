@@ -1,5 +1,6 @@
 import { Box, Text, useInput, useStdin } from 'ink';
 import React, { useEffect, useRef, useState } from 'react';
+import type { ProviderId } from '../../auth/types';
 import type { SkillEntry } from '../../skills/types';
 import {
   applyAutocompleteSuggestion,
@@ -14,12 +15,15 @@ export interface CommandInputProps {
   onEscapeWhenIdle?: () => void;
   workspaceFiles?: readonly string[];
   skills?: readonly SkillEntry[];
+  connectedProviders?: Partial<Record<ProviderId, boolean>>;
+  statusHint?: string;
   suggestionsEnabled?: boolean;
   maxVisibleSuggestions?: number;
   showDescriptions?: boolean;
 }
 
 const DEFAULT_MAX_VISIBLE_SUGGESTIONS = 6;
+const MAX_COMMAND_HISTORY = 50;
 
 function stripControlChars(text: string): string {
   return text.replace(/[\u0000-\u001f\u007f-\u009f]/g, '');
@@ -55,7 +59,15 @@ function splitChunkLines(
   };
 }
 
-/** Interactive single-line command/prompt input with monochrome autocomplete and piped non-TTY support. */
+function shouldRecordHistory(line: string, suggestionsEnabled: boolean): boolean {
+  const trimmed = line.trim();
+  if (!trimmed || !suggestionsEnabled) return false;
+  // Never store inline API keys from `/auth login <provider> <secret>` inside history recall.
+  if (/^\/auth\s+login\s+\S+\s+\S+/i.test(trimmed)) return false;
+  return true;
+}
+
+/** Interactive single-line command/prompt input with visible caret, cursor editing, history, and autocomplete. */
 export const CommandInput: React.FC<CommandInputProps> = ({
   placeholder = 'Digite /help ou prompt...',
   onSubmit,
@@ -63,23 +75,32 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   onEscapeWhenIdle,
   workspaceFiles = [],
   skills = [],
+  connectedProviders,
+  statusHint,
   suggestionsEnabled = true,
   maxVisibleSuggestions = DEFAULT_MAX_VISIBLE_SUGGESTIONS,
   showDescriptions = true,
 }) => {
   const [value, setValue] = useState('');
+  const [cursor, setCursor] = useState(0);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [dismissedForValue, setDismissedForValue] = useState<string | null>(null);
 
   const valueRef = useRef('');
+  const cursorRef = useRef(0);
   const selectedIndexRef = useRef(0);
   const dismissedForValueRef = useRef<string | null>(null);
   const pendingCrRef = useRef(false);
+  const historyRef = useRef<string[]>([]);
+  const historyIdxRef = useRef(-1);
+  const draftBeforeHistoryRef = useRef('');
+
   const onSubmitRef = useRef(onSubmit);
   const onInputEndRef = useRef(onInputEnd);
   const onEscapeWhenIdleRef = useRef(onEscapeWhenIdle);
   const workspaceFilesRef = useRef(workspaceFiles);
   const skillsRef = useRef(skills);
+  const connectedProvidersRef = useRef(connectedProviders);
   const suggestionsEnabledRef = useRef(suggestionsEnabled);
 
   const { isRawModeSupported, stdin } = useStdin();
@@ -90,13 +111,18 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   onEscapeWhenIdleRef.current = onEscapeWhenIdle;
   workspaceFilesRef.current = workspaceFiles;
   skillsRef.current = skills;
+  connectedProvidersRef.current = connectedProviders;
   suggestionsEnabledRef.current = suggestionsEnabled;
 
-  const updateInputState = (nextValue: string) => {
+  const updateInputState = (nextValue: string, nextCursor = [...nextValue].length) => {
+    const maxPos = [...nextValue].length;
+    const clampedCursor = Math.max(0, Math.min(nextCursor, maxPos));
     valueRef.current = nextValue;
+    cursorRef.current = clampedCursor;
     selectedIndexRef.current = 0;
     dismissedForValueRef.current = null;
     setValue(nextValue);
+    setCursor(clampedCursor);
     setSelectedIndex(0);
     setDismissedForValue(null);
   };
@@ -112,8 +138,24 @@ export const CommandInput: React.FC<CommandInputProps> = ({
     return getAutocompleteSuggestions(
       currentValue,
       workspaceFilesRef.current,
-      skillsRef.current
+      skillsRef.current,
+      connectedProvidersRef.current
     );
+  };
+
+  const commitSubmitted = (line: string) => {
+    if (shouldRecordHistory(line, suggestionsEnabledRef.current)) {
+      const hist = historyRef.current;
+      if (hist[hist.length - 1] !== line) {
+        hist.push(line);
+        if (hist.length > MAX_COMMAND_HISTORY) {
+          hist.shift();
+        }
+      }
+    }
+    historyIdxRef.current = -1;
+    draftBeforeHistoryRef.current = '';
+    onSubmitRef.current(line);
   };
 
   useInput(
@@ -130,6 +172,23 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         return;
       }
 
+      if (key.leftArrow) {
+        pendingCrRef.current = false;
+        const nextPos = Math.max(0, cursorRef.current - 1);
+        cursorRef.current = nextPos;
+        setCursor(nextPos);
+        return;
+      }
+
+      if (key.rightArrow) {
+        pendingCrRef.current = false;
+        const maxPos = [...valueRef.current].length;
+        const nextPos = Math.min(maxPos, cursorRef.current + 1);
+        cursorRef.current = nextPos;
+        setCursor(nextPos);
+        return;
+      }
+
       if (key.upArrow) {
         pendingCrRef.current = false;
         const active = getActiveSuggestions(valueRef.current);
@@ -137,6 +196,17 @@ export const CommandInput: React.FC<CommandInputProps> = ({
           const nextIdx = (selectedIndexRef.current - 1 + active.length) % active.length;
           selectedIndexRef.current = nextIdx;
           setSelectedIndex(nextIdx);
+          return;
+        }
+        const hist = historyRef.current;
+        if (hist.length > 0) {
+          if (historyIdxRef.current === -1) {
+            draftBeforeHistoryRef.current = valueRef.current;
+            historyIdxRef.current = hist.length - 1;
+          } else if (historyIdxRef.current > 0) {
+            historyIdxRef.current -= 1;
+          }
+          updateInputState(hist[historyIdxRef.current]);
         }
         return;
       }
@@ -148,6 +218,17 @@ export const CommandInput: React.FC<CommandInputProps> = ({
           const nextIdx = (selectedIndexRef.current + 1) % active.length;
           selectedIndexRef.current = nextIdx;
           setSelectedIndex(nextIdx);
+          return;
+        }
+        const hist = historyRef.current;
+        if (historyIdxRef.current !== -1) {
+          if (historyIdxRef.current < hist.length - 1) {
+            historyIdxRef.current += 1;
+            updateInputState(hist[historyIdxRef.current]);
+          } else {
+            historyIdxRef.current = -1;
+            updateInputState(draftBeforeHistoryRef.current);
+          }
         }
         return;
       }
@@ -170,9 +251,9 @@ export const CommandInput: React.FC<CommandInputProps> = ({
           const selected = active[safeIdx];
           const completed = applyAutocompleteSuggestion(valueRef.current, selected);
           if (selected.autoSubmitOnEnter) {
-            updateInputState('');
+            updateInputState('', 0);
             pendingCrRef.current = true;
-            onSubmitRef.current(completed);
+            commitSubmitted(completed);
           } else {
             pendingCrRef.current = false;
             updateInputState(completed);
@@ -181,17 +262,19 @@ export const CommandInput: React.FC<CommandInputProps> = ({
         }
 
         const current = valueRef.current;
-        updateInputState('');
+        updateInputState('', 0);
         pendingCrRef.current = true;
-        onSubmitRef.current(current);
+        commitSubmitted(current);
         return;
       }
 
       if (key.backspace || key.delete) {
         pendingCrRef.current = false;
         const chars = [...valueRef.current];
-        if (chars.length > 0) {
-          updateInputState(chars.slice(0, -1).join(''));
+        const cur = Math.max(0, Math.min(cursorRef.current, chars.length));
+        if (cur > 0) {
+          const nextChars = [...chars.slice(0, cur - 1), ...chars.slice(cur)];
+          updateInputState(nextChars.join(''), cur - 1);
         }
         return;
       }
@@ -202,13 +285,27 @@ export const CommandInput: React.FC<CommandInputProps> = ({
       }
 
       if (input) {
+        const hasLineBreak = /[\r\n]/.test(input);
+        if (!hasLineBreak && !(pendingCrRef.current && input.startsWith('\n'))) {
+          pendingCrRef.current = false;
+          const inserted = [...stripControlChars(input)];
+          if (inserted.length > 0) {
+            const chars = [...valueRef.current];
+            const cur = Math.max(0, Math.min(cursorRef.current, chars.length));
+            const nextChars = [...chars.slice(0, cur), ...inserted, ...chars.slice(cur)];
+            historyIdxRef.current = -1;
+            updateInputState(nextChars.join(''), cur + inserted.length);
+          }
+          return;
+        }
+
         const split = splitChunkLines(valueRef.current, input, pendingCrRef.current);
         pendingCrRef.current = split.trailingCr;
 
         if (split.completedLines.length > 0) {
           updateInputState(split.remainder);
           for (const line of split.completedLines) {
-            onSubmitRef.current(line);
+            commitSubmitted(line);
           }
           return;
         }
@@ -234,7 +331,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
       pipeBuffer = split.remainder;
       pipePendingCr = split.trailingCr;
       for (const line of split.completedLines) {
-        onSubmitRef.current(line);
+        commitSubmitted(line);
       }
     };
 
@@ -243,7 +340,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
       if (pipeBuffer.length > 0) {
         const remaining = pipeBuffer;
         pipeBuffer = '';
-        onSubmitRef.current(remaining);
+        commitSubmitted(remaining);
       }
       onInputEndRef.current?.();
     };
@@ -262,7 +359,7 @@ export const CommandInput: React.FC<CommandInputProps> = ({
 
   const suggestions =
     rawModeActive && suggestionsEnabled && dismissedForValue !== value
-      ? getAutocompleteSuggestions(value, workspaceFiles, skills)
+      ? getAutocompleteSuggestions(value, workspaceFiles, skills, connectedProviders)
       : [];
   const maxVisible = Math.max(1, maxVisibleSuggestions);
   const safeSelected =
@@ -276,6 +373,18 @@ export const CommandInput: React.FC<CommandInputProps> = ({
   );
   const visibleSuggestions = suggestions.slice(windowStart, windowStart + maxVisible);
   const hiddenCount = Math.max(0, suggestions.length - visibleSuggestions.length);
+
+  const chars = [...value];
+  const safeCursor = Math.max(0, Math.min(cursor, chars.length));
+  const beforeCursor = chars.slice(0, safeCursor).join('');
+  const afterCursor = chars.slice(safeCursor).join('');
+
+  const defaultHint =
+    '[Enter] enviar · [/] comandos · [$] skills · [@] arquivos · [←→] cursor · [↑↓] histórico';
+  const renderedHint =
+    suggestions.length > 0
+      ? `[↑↓] mover (${safeSelected + 1}/${suggestions.length}) · [Tab] completar · [Enter] usar · [Esc] fechar`
+      : statusHint ?? defaultHint;
 
   return (
     <Box flexDirection="column">
@@ -297,18 +406,34 @@ export const CommandInput: React.FC<CommandInputProps> = ({
               </Text>
             );
           })}
-          {hiddenCount > 0 && (
-            <Text dimColor>
-              (+{hiddenCount} {hiddenCount === 1 ? 'opção' : 'opções'} · ↑↓ Tab/Enter Esc)
-            </Text>
-          )}
+          <Text dimColor wrap="truncate-end">
+            {hiddenCount > 0
+              ? `(+${hiddenCount} ${hiddenCount === 1 ? 'opção' : 'opções'} · ${safeSelected + 1}/${suggestions.length})`
+              : `${safeSelected + 1}/${suggestions.length} ${suggestions.length === 1 ? 'opção' : 'opções'}`}
+          </Text>
         </Box>
       )}
       <Box borderStyle="single" paddingX={1}>
-        <Text>
-          &gt; {value.length > 0 ? value : <Text dimColor>{placeholder}</Text>}
-        </Text>
+        {value.length === 0 ? (
+          <Text>
+            &gt; <Text bold>|</Text>
+            <Text dimColor>{placeholder}</Text>
+          </Text>
+        ) : (
+          <Text>
+            &gt; {beforeCursor}
+            <Text bold>|</Text>
+            {afterCursor}
+          </Text>
+        )}
       </Box>
+      {rawModeActive && (
+        <Box paddingX={1}>
+          <Text dimColor wrap="truncate-end">
+            {renderedHint}
+          </Text>
+        </Box>
+      )}
     </Box>
   );
 };

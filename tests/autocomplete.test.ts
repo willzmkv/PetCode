@@ -216,5 +216,11 @@ describe('autocomplete', () => {
       sampleSkills
     );
     expect(resumeFiles[0].label).toBe('.petcode/handoffs/latest.md');
+
+    const modelConnected = getAutocompleteSuggestions('/model claude', SAMPLE_FILES, sampleSkills, {
+      'claude-cli': true,
+      'codex-cli': false,
+    });
+    expect(modelConnected[0].description).toContain('[Conectado]');
   });
 });

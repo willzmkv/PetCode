@@ -863,4 +863,59 @@ describe('TUI Layout A', () => {
     stdin.write('/resume\r');
     await waitForFrame(lastFrame, (out) => out.includes('Sessão retomada: Sessao TUI'));
   });
+
+  it('renders visible | caret, mid-word left/right cursor editing, keyboard hints, and TopDock connection info', async () => {
+    const submitted: string[] = [];
+    const { stdin, lastFrame } = render(
+      <CommandInput
+        placeholder="Digite..."
+        workspaceFiles={['src/index.ts']}
+        statusHint="● Conectado: claude-cli · Enter enviar"
+        onSubmit={(v) => submitted.push(v)}
+      />
+    );
+    await waitForFrame(lastFrame, (out) => out.includes('> |Digite...') && out.includes('Conectado: claude-cli'));
+    await flushEffects();
+
+    // Type 'ac', move left 1 char with LeftArrow, insert 'b' -> 'abc' with visible caret
+    stdin.write('ac');
+    await waitForFrame(lastFrame, (out) => out.includes('> ac|'));
+    stdin.write('\x1b[D');
+    await waitForFrame(lastFrame, (out) => out.includes('> a|c'));
+    stdin.write('b');
+    await waitForFrame(lastFrame, (out) => out.includes('> ab|c'));
+    stdin.write('\r');
+    await waitForCondition(() => submitted.length === 1);
+    expect(submitted[0]).toBe('abc');
+
+    // Popup displays keyboard navigation footer even for small list
+    stdin.write('/sw');
+    await waitForFrame(
+      lastFrame,
+      (out) =>
+        out.includes('▸ /switch-pet') &&
+        out.includes('[Tab] completar') &&
+        out.includes('[Esc] fechar')
+    );
+
+    // TopDock renders side-by-side connection & shortcut card cleanly at 95 cols
+    const { lastFrame: dockFrame } = render(
+      <TopDock
+        snapshot={mockSnap}
+        columns={95}
+        connection={{
+          provider: 'claude-cli',
+          model: 'default',
+          connected: true,
+          enabledSkillsCount: 93,
+          busy: false,
+        }}
+      />
+    );
+    const dockOut = dockFrame() ?? '';
+    expect(dockOut).toContain('CONEXÃO & ATALHOS');
+    expect(dockOut).toContain('claude-cli');
+    expect(dockOut).toContain('93 ativas');
+    expect(dockOut).toContain('/auth');
+  });
 });

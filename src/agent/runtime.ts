@@ -79,6 +79,7 @@ export class AgentRuntime {
   private activeModel: string = DEFAULT_MODELS['claude-cli'];
   private history: ChatMessage[] = [];
   private cliSessions: Partial<Record<'claude-cli' | 'codex-cli', string>> = {};
+  private connectedProviders: Partial<Record<ProviderId, boolean>> = {};
   private pendingCliContextPrefix: string | null = null;
   private initialized = false;
 
@@ -146,6 +147,8 @@ export class AgentRuntime {
     });
     await this.skills.reload();
 
+    const report = await this.getAuthStatusReport();
+
     if (settings.activeProvider) {
       this.activeProvider = settings.activeProvider;
       this.activeModel = settings.activeModel ?? DEFAULT_MODELS[settings.activeProvider];
@@ -153,26 +156,8 @@ export class AgentRuntime {
       return;
     }
 
-    const [claudeStat, codexStat, authData] = await Promise.all([
-      probeCliAuthStatus('claude-cli', this.cliRunner),
-      probeCliAuthStatus('codex-cli', this.cliRunner),
-      this.authStore.load(),
-    ]);
-
-    if (claudeStat.loggedIn) {
-      this.activeProvider = 'claude-cli';
-    } else if (codexStat.loggedIn) {
-      this.activeProvider = 'codex-cli';
-    } else if (this.authStore.resolveApiKey('anthropic-api', authData, this.env)) {
-      this.activeProvider = 'anthropic-api';
-    } else if (this.authStore.resolveApiKey('openai-api', authData, this.env) || authData.oauth['openai-api']) {
-      this.activeProvider = 'openai-api';
-    } else if (authData.oauth['google-oauth'] || this.authStore.resolveApiKey('google-oauth', authData, this.env)) {
-      this.activeProvider = 'google-oauth';
-    } else {
-      this.activeProvider = 'claude-cli';
-    }
-
+    const firstConnected = report.find((item) => item.configured);
+    this.activeProvider = firstConnected ? firstConnected.provider : 'claude-cli';
     this.activeModel = DEFAULT_MODELS[this.activeProvider];
     this.initialized = true;
   }
@@ -190,6 +175,8 @@ export class AgentRuntime {
       historyLength: this.history.length,
       skillsCount: this.skills.listAll().length,
       enabledSkillsCount: this.skills.listEnabled().length,
+      connectedProviders: { ...this.connectedProviders },
+      hasAnyAuth: Object.values(this.connectedProviders).some(Boolean),
     };
   }
 
@@ -206,7 +193,7 @@ export class AgentRuntime {
     const gooOAuth = authData.oauth['google-oauth'];
     const gooKey = this.authStore.resolveApiKey('google-oauth', authData, this.env);
 
-    return [
+    const statuses: ProviderAuthStatus[] = [
       {
         provider: 'claude-cli',
         active: this.activeProvider === 'claude-cli',
@@ -253,6 +240,11 @@ export class AgentRuntime {
             : 'Não configurada',
       },
     ];
+
+    for (const item of statuses) {
+      this.connectedProviders[item.provider] = item.configured;
+    }
+    return statuses;
   }
 
   async login(providerInput: string, credentialArg?: string): Promise<{ ok: boolean; message: string }> {
@@ -267,6 +259,7 @@ export class AgentRuntime {
     if (normalized === 'claude-cli' || normalized === 'codex-cli') {
       const res = await runOfficialCliLogin(normalized, this.cliRunner);
       if (res.ok) {
+        this.connectedProviders[normalized] = true;
         await this.switchActiveProvider(normalized);
       }
       return res;
@@ -281,6 +274,7 @@ export class AgentRuntime {
         };
       }
       await this.authStore.setApiKey(normalized, credentialArg);
+      this.connectedProviders[normalized] = true;
       await this.switchActiveProvider(normalized);
       return {
         ok: true,
@@ -334,6 +328,7 @@ export class AgentRuntime {
       { fetchFn: this.fetchFn, openBrowser: this.openBrowser }
     );
     await this.authStore.setOAuthCredential('google-oauth', cred);
+    this.connectedProviders['google-oauth'] = true;
     await this.switchActiveProvider('google-oauth');
     return {
       ok: true,
@@ -348,9 +343,14 @@ export class AgentRuntime {
     }
     if (normalized === 'claude-cli' || normalized === 'codex-cli') {
       delete this.cliSessions[normalized];
-      return runOfficialCliLogout(normalized, this.cliRunner);
+      const res = await runOfficialCliLogout(normalized, this.cliRunner);
+      if (res.ok) {
+        this.connectedProviders[normalized] = false;
+      }
+      return res;
     }
     await this.authStore.clearProvider(normalized);
+    this.connectedProviders[normalized] = false;
     return { ok: true, message: `Credenciais locais removidas para ${normalized}.` };
   }
 

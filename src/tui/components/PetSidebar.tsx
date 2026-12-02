@@ -5,6 +5,7 @@ import { PetLcdPanel } from './PetLcdPanel';
 const SIDEBAR_HINTS = [
   '/feed /water /bath /play /pet /sleep /wake /heal',
   '/switch-pet /config /sim /status /help /quit',
+  '/auth /model /skills /compact /resume ($skill)',
 ] as const;
 
 /** Fixed 52-column left sidebar displaying the monochrome half-block LCD, status bars, and hints. */

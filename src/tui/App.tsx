@@ -86,9 +86,17 @@ export const App: React.FC<AppProps> = ({
     command: string;
     reasons: string[];
   } | null>(null);
+  const [isAgentBusy, setIsAgentBusy] = useState(false);
+  const [spinnerIdx, setSpinnerIdx] = useState(0);
 
-  const welcomeMessage = runtime
-    ? `PetCode iniciado (${runtime.getState().provider} · ${runtime.getState().model} · ${runtime.getState().enabledSkillsCount} skills). Digite /help ou um prompt.`
+  const initialRuntime = runtime?.getState();
+  const initialConnected = Boolean(
+    initialRuntime?.connectedProviders[initialRuntime.provider]
+  );
+  const welcomeMessage = initialRuntime
+    ? initialConnected
+      ? `● Conectado em ${initialRuntime.provider}/${initialRuntime.model} (${initialRuntime.enabledSkillsCount} skills). Digite um prompt ou /help.`
+      : '○ Nenhum provedor conectado ainda. Use /auth login <claude-cli|codex-cli|google-oauth|anthropic-api|openai-api>.'
     : WELCOME_LOG_OFFLINE;
 
   const nextLogIdRef = useRef((initialLogs?.length ?? 0) + 2);
@@ -98,6 +106,7 @@ export const App: React.FC<AppProps> = ({
 
   const isMountedRef = useRef(true);
   const isQuittingRef = useRef(false);
+  const agentBusyRef = useRef(false);
   const simAbortRef = useRef<AbortController | null>(null);
   const agentAbortRef = useRef<AbortController | null>(null);
   const agentRunPromiseRef = useRef<Promise<void> | null>(null);
@@ -145,6 +154,8 @@ export const App: React.FC<AppProps> = ({
   }, []);
 
   const abortActiveAgent = useCallback(() => {
+    agentBusyRef.current = false;
+    if (isMountedRef.current) setIsAgentBusy(false);
     if (pendingApprovalRef.current) {
       const pending = pendingApprovalRef.current;
       pendingApprovalRef.current = null;
@@ -193,6 +204,9 @@ export const App: React.FC<AppProps> = ({
 
     const timer = setInterval(() => {
       engine.tick();
+      if (agentBusyRef.current && isMountedRef.current) {
+        setSpinnerIdx((prev) => (prev + 1) % 8);
+      }
     }, TICK_INTERVAL_MS);
 
     return () => {
@@ -259,6 +273,8 @@ export const App: React.FC<AppProps> = ({
 
       const controller = new AbortController();
       agentAbortRef.current = controller;
+      agentBusyRef.current = true;
+      setIsAgentBusy(true);
 
       let activeLineId: number | null = null;
       let activeLineText = '';
@@ -343,6 +359,10 @@ export const App: React.FC<AppProps> = ({
         .finally(() => {
           if (agentAbortRef.current === controller) {
             agentAbortRef.current = null;
+            agentBusyRef.current = false;
+            if (isMountedRef.current) {
+              setIsAgentBusy(false);
+            }
           }
           if (agentRunPromiseRef.current === runPromise) {
             agentRunPromiseRef.current = null;
@@ -793,20 +813,65 @@ export const App: React.FC<AppProps> = ({
   const bannerMessage = pendingApproval
     ? `Comando destrutivo: ${pendingApproval.command}`
     : snapshot.pendingExhaustionPrompt?.message;
+
+  const SPINNER_CHARS = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧'] as const;
+  const spinnerChar = SPINNER_CHARS[spinnerIdx % SPINNER_CHARS.length];
+  const activeConnected = Boolean(
+    runtimeState && runtimeState.connectedProviders[runtimeState.provider]
+  );
+  const connDot = activeConnected ? '●' : '○';
+  const busySuffix = isAgentBusy ? ` · ${spinnerChar} Executando...` : '';
   const headerTitle = runtimeState
-    ? `PETCODE AGENT · ${runtimeState.provider} (${runtimeState.model}) · ${runtimeState.enabledSkillsCount} skills`
+    ? `PETCODE AGENT · ${connDot} ${runtimeState.provider} (${runtimeState.model}) · ${runtimeState.enabledSkillsCount} skills${busySuffix}`
     : 'PETCODE AGENT (MODO OFFLINE)';
+
+  const showDisconnectedCallout = Boolean(
+    runtimeState && !runtimeState.hasAnyAuth && !bannerMessage
+  );
+
+  const statusHint = bannerMessage
+    ? 'Ação pendente · [S/Enter] confirmar · [N/Esc] recusar'
+    : isAgentBusy && runtimeState
+      ? `${spinnerChar} Trabalhando com ${runtimeState.provider}/${runtimeState.model}... · [Esc] ou /abort cancelar`
+      : runtimeState && !runtimeState.hasAnyAuth
+        ? '○ Desconectado · digite /auth login claude-cli (ou codex-cli / google-oauth / anthropic-api)'
+        : runtimeState
+          ? `● ${runtimeState.provider}/${runtimeState.model} · [Enter] enviar · [/] cmd · [$] skills · [@] arq · [←→] cursor · [↑↓] hist`
+          : undefined;
 
   return (
     <Box flexDirection={isSidebar ? 'row' : 'column'} padding={isCompact ? 1 : 0}>
       {isSidebar && <PetSidebar snapshot={snapshot} />}
-      {isTopdock && <TopDock snapshot={snapshot} />}
+      {isTopdock && (
+        <TopDock
+          snapshot={snapshot}
+          columns={cols}
+          connection={
+            runtimeState
+              ? {
+                  provider: runtimeState.provider,
+                  model: runtimeState.model,
+                  connected: activeConnected,
+                  enabledSkillsCount: runtimeState.enabledSkillsCount,
+                  busy: isAgentBusy,
+                  spinnerChar,
+                }
+              : undefined
+          }
+        />
+      )}
       {isCompact && (
         <Box flexDirection="column">
           <Text bold>
             {snapshot.petName.toUpperCase()} [{snapshot.stateLabel}] E:
             {clampPercent(snapshot.needs.energy)}% T:{clampPercent(snapshot.tokens.percentUsed)}%
           </Text>
+          {runtimeState && (
+            <Text dimColor wrap="truncate-end">
+              {connDot} {runtimeState.provider}/{runtimeState.model}
+              {isAgentBusy ? ` ${spinnerChar}` : ''} · {runtimeState.enabledSkillsCount} skills
+            </Text>
+          )}
           <Text dimColor>Amplie o terminal (&ge;60 cols) para exibir o visor LCD.</Text>
         </Box>
       )}
@@ -820,6 +885,14 @@ export const App: React.FC<AppProps> = ({
         )}
         {!isCompact && <EventStream logs={logs} />}
         {bannerMessage && <ExhaustionBanner message={bannerMessage} />}
+        {showDisconnectedCallout && (
+          <Box borderStyle="single" paddingX={1} marginBottom={1}>
+            <Text bold wrap="truncate-end">
+              ○ Nenhum provedor conectado — use /auth login
+              &lt;claude-cli|codex-cli|google-oauth|anthropic-api|openai-api&gt;
+            </Text>
+          </Box>
+        )}
         <CommandInput
           onSubmit={handleSubmit}
           onInputEnd={handleInputEnd}
@@ -839,6 +912,8 @@ export const App: React.FC<AppProps> = ({
           }}
           workspaceFiles={activeFiles}
           skills={skillsList}
+          connectedProviders={runtimeState?.connectedProviders}
+          statusHint={statusHint}
           suggestionsEnabled={!bannerMessage}
           maxVisibleSuggestions={isCompact ? 3 : 6}
           showDescriptions={!isCompact}
