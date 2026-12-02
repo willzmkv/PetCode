@@ -23,8 +23,13 @@ export const INITIAL_NEEDS: PetNeeds = {
 
 function clampNeed(n: number, fallback = 0): number {
   const finite = Number.isFinite(n) ? n : fallback;
-  const clamped = Math.max(0, Math.min(100, Math.round(finite * 100) / 100));
+  const clamped = Math.max(0, Math.min(100, finite));
   return clamped === 0 ? 0 : clamped;
+}
+
+function roundNeedDisplay(n: number): number {
+  const rounded = Math.round(n * 100) / 100;
+  return rounded === 0 ? 0 : rounded;
 }
 
 function sanitizeConfig(config: PetCodeConfig): PetCodeConfig {
@@ -235,9 +240,16 @@ export class NeedsManager {
     if (this.needs.energy > 0) this.dismissedEnergyAlert = false;
   }
 
-  /** Return a defensive copy of current vital needs. */
+  /** Return a defensive copy of current vital needs rounded to 2 decimals for display. */
   getNeeds(): PetNeeds {
-    return { ...this.needs };
+    return {
+      energy: roundNeedDisplay(this.needs.energy),
+      hunger: roundNeedDisplay(this.needs.hunger),
+      hygiene: roundNeedDisplay(this.needs.hygiene),
+      hydration: roundNeedDisplay(this.needs.hydration),
+      mood: roundNeedDisplay(this.needs.mood),
+      health: roundNeedDisplay(this.needs.health),
+    };
   }
 
   /** Return the current streak of consecutive failed tool results. */

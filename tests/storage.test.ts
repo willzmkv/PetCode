@@ -172,4 +172,22 @@ describe('PetStorage', () => {
     expect(reloaded).toEqual(serialized);
     expect(readdirSync(dir).some((f) => f.includes('.corrupt.bak'))).toBe(false);
   });
+
+  it('rejects failing writes cleanly without unhandled rejections and keeps subsequent queued writes working', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'petcode-write-fail-'));
+    tempDirs.push(dir);
+    const blockingPath = join(dir, 'not-a-directory');
+    writeFileSync(blockingPath, 'occupied', 'utf8');
+
+    const storage = new PetStorage(blockingPath);
+    const first = storage.saveConfig(DEFAULT_CONFIG);
+    const second = storage.saveConfig({ ...DEFAULT_CONFIG, activePet: 'gato' });
+    await expect(first).rejects.toThrow();
+    await expect(second).rejects.toThrow();
+
+    // Remove the blocking regular file and confirm the same storage queue recovers cleanly
+    rmSync(blockingPath, { force: true });
+    await storage.saveConfig({ ...DEFAULT_CONFIG, activePet: 'coelho' });
+    expect((await storage.loadConfig()).activePet).toBe('coelho');
+  });
 });

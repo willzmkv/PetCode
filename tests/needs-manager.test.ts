@@ -245,6 +245,31 @@ describe('NeedsManager', () => {
     const restored = new NeedsManager(DEFAULT_CONFIG, serialized);
     expect(restored.serialize()).toEqual(serialized);
   });
+
+  it('preserves sub-tick precision across 250ms (4 FPS) real-time ticks without rounding freeze or drift', () => {
+    const dtMinutes = 0.25 / 60;
+
+    // 2400 active ticks = 10 minutes at 4 FPS with DEFAULT_CONFIG (workDurationMinutes: 480)
+    const active = new NeedsManager(DEFAULT_CONFIG);
+    for (let i = 0; i < 2400; i++) active.advanceTime(dtMinutes, true, false);
+    expect(active.getNeeds().energy).toBeCloseTo(97.92, 2);
+    expect(active.getNeeds().hydration).toBeCloseTo(80, 2);
+    expect(active.getNeeds().hunger).toBeCloseTo(70, 2);
+    expect(active.serialize().needs.energy).toBeCloseTo(100 - (100 / 480) * 10, 8);
+
+    // 240 idle ticks = 1 minute at 4 FPS
+    const idle = new NeedsManager(DEFAULT_CONFIG);
+    for (let i = 0; i < 240; i++) idle.advanceTime(dtMinutes, false, false);
+    expect(idle.getNeeds().hunger).toBeCloseTo(84.5, 2);
+    expect(idle.getNeeds().mood).toBeCloseTo(79.5, 2);
+
+    // 240 sleeping ticks = 1 minute at 4 FPS from 0 energy
+    const sleeping = new NeedsManager(DEFAULT_CONFIG, {
+      needs: { ...INITIAL_NEEDS, energy: 0 },
+    });
+    for (let i = 0; i < 240; i++) sleeping.advanceTime(dtMinutes, false, true);
+    expect(sleeping.getNeeds().energy).toBeCloseTo(25, 2);
+  });
 });
 
 describe('writeHandoffReport', () => {

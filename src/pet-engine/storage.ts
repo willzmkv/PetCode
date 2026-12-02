@@ -55,11 +55,13 @@ export class PetStorage {
   private enqueueWrite(filePath: string, task: () => Promise<void>): Promise<void> {
     const prev = this.writeQueues.get(filePath) ?? Promise.resolve();
     const next = prev.catch(() => undefined).then(task);
-    const tracked = next.finally(() => {
-      if (this.writeQueues.get(filePath) === tracked) {
-        this.writeQueues.delete(filePath);
-      }
-    });
+    const tracked = next
+      .catch(() => undefined)
+      .finally(() => {
+        if (this.writeQueues.get(filePath) === tracked) {
+          this.writeQueues.delete(filePath);
+        }
+      });
     this.writeQueues.set(filePath, tracked);
     return next;
   }
