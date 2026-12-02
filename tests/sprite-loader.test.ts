@@ -7,6 +7,7 @@ import {
   PET_STATES,
   SPRITE_HEIGHT,
   SPRITE_WIDTH,
+  type PetAsset,
   type PetStateAnimation,
   type PetStateName,
 } from '../src/contracts/pet';
@@ -78,6 +79,30 @@ describe('sprite-loader', () => {
     const walkLeft = resolveStateAnimation(minimal, 'walk_left');
     expect(walkLeft.fps).toBe(4);
     expect(walkLeft.frames[0][0].endsWith('##')).toBe(true);
+
+    const explicitWalkLeft = makeAnim('###', 6);
+    const withExplicitWalkLeft = makeAsset({
+      idle: makeAnim('#', 3),
+      walk_right: makeAnim('##', 4),
+      walk_left: explicitWalkLeft,
+    });
+    expect(resolveStateAnimation(withExplicitWalkLeft, 'walk_left')).toEqual(explicitWalkLeft);
+  });
+
+  it('falls back to EMERGENCY_PET idle when an unsafe asset is missing idle', () => {
+    const unsafeAsset = {
+      id: 'broken',
+      name: 'Broken',
+      species: 'broken',
+      version: 1,
+      frameWidth: SPRITE_WIDTH,
+      frameHeight: SPRITE_HEIGHT,
+      anchor: 'bottom-center',
+      bubbleOffset: { dx: 18, dy: -9 },
+      states: {},
+    } as unknown as PetAsset;
+
+    expect(resolveStateAnimation(unsafeAsset, 'writing')).toEqual(EMERGENCY_PET.states.idle);
   });
 
   it('falls back through every state chain deterministically on idle-only and partial assets', () => {
@@ -204,11 +229,35 @@ describe('sprite-loader', () => {
         },
       })
     ).toThrow(/snoopy.*beagle.*idle/i);
+
+    expect(() => validatePetAsset(null)).toThrow(/Invalid pet asset "unknown"/);
+    expect(() => validatePetAsset([], 'custom-arr')).toThrow(/Invalid pet asset "custom-arr"/);
+
+    const manyBadRows = Array.from({ length: 24 }, () => '.');
+    expect(() =>
+      validatePetAsset({
+        id: 'coelho',
+        name: 'Coelho',
+        species: 'rabbit',
+        version: 1,
+        frameWidth: 32,
+        frameHeight: 24,
+        anchor: 'bottom-center',
+        bubbleOffset: { dx: 20, dy: -10 },
+        states: {
+          idle: { fps: 2, loop: true, frames: [manyBadRows] },
+        },
+      })
+    ).toThrow(/\(\+\d+ more\)/);
   });
 
-  it('rejects malformed pet JSON files with pet id context', async () => {
+  it('rejects missing, malformed, and ID-mismatched pet JSON files with pet id context', async () => {
     const tempDir = await mkdtemp(join(tmpdir(), 'petcode-loader-'));
     try {
+      await expect(loadPetAsset('coelho', tempDir)).rejects.toThrow(
+        /Failed to read pet asset "coelho".*coelho\.pet\.json/i
+      );
+
       await writeFile(
         join(tempDir, 'galinha.pet.json'),
         JSON.stringify({
@@ -229,19 +278,59 @@ describe('sprite-loader', () => {
 
       await writeFile(join(tempDir, 'gato.pet.json'), '{not-valid-json', 'utf8');
       await expect(loadPetAsset('gato', tempDir)).rejects.toThrow(/Invalid JSON.*gato/i);
+
+      await writeFile(
+        join(tempDir, 'cachorro.pet.json'),
+        JSON.stringify({
+          id: 'coelho',
+          name: 'Coelho',
+          species: 'rabbit',
+          version: 1,
+          frameWidth: 32,
+          frameHeight: 24,
+          anchor: 'bottom-center',
+          bubbleOffset: { dx: 20, dy: -10 },
+          states: {
+            idle: { fps: 2, loop: true, frames: [makeFrame('#')] },
+          },
+        }),
+        'utf8'
+      );
+      await expect(loadPetAsset('cachorro', tempDir)).rejects.toThrow(
+        /mismatch.*cachorro.*coelho/i
+      );
     } finally {
       await rm(tempDir, { recursive: true, force: true });
     }
   });
 
   it('loads all 5 initial pet assets cleanly', async () => {
+    const groundedStates: PetStateName[] = [
+      'idle',
+      'eating',
+      'drinking',
+      'sad',
+      'sleeping',
+      'waking',
+    ];
     for (const petId of PET_SPECIES) {
       const asset = await loadPetAsset(petId);
       expect(asset.id).toBe(petId);
       expect(asset.frameWidth).toBe(32);
       expect(asset.frameHeight).toBe(24);
       for (const state of PET_STATES) {
+        expect(asset.states[state]).toBeDefined();
         expect(resolveStateAnimation(asset, state).frames.length).toBeGreaterThan(0);
+      }
+      for (const grounded of groundedStates) {
+        for (const frame of resolveStateAnimation(asset, grounded).frames) {
+          expect(frame[SPRITE_HEIGHT - 1]).toContain('#');
+        }
+      }
+      if (petId !== 'snoopy') {
+        const sleepFrames = resolveStateAnimation(asset, 'sleeping').frames;
+        expect(sleepFrames.length).toBeGreaterThanOrEqual(2);
+        expect(sleepFrames[0]).not.toEqual(sleepFrames[1]);
       }
     }
   });

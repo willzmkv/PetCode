@@ -12,7 +12,10 @@ import {
   type SpriteFrame,
 } from '../contracts/pet';
 
-export const FALLBACK_CHAIN: Record<PetStateName, PetStateName[]> = {
+// NOTE: happy <-> interacting and startled <-> surprised are intentionally symmetric.
+// resolveStateAnimation performs a non-recursive linear scan over FALLBACK_CHAIN[state],
+// so symmetric pairs cannot loop. Keep lookup non-recursive.
+export const FALLBACK_CHAIN: Record<PetStateName, readonly PetStateName[]> = {
   idle: [],
   walk_right: ['idle'],
   walk_left: ['walk_right', 'idle'],
@@ -60,15 +63,22 @@ export function mirrorFrameHorizontal(frame: SpriteFrame): SpriteFrame {
 }
 
 function describePetContext(raw: unknown, petHint?: string): string {
-  if (raw && typeof raw === 'object') {
+  const hint = typeof petHint === 'string' ? petHint.trim() : '';
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     const rec = raw as Record<string, unknown>;
-    const id = typeof rec.id === 'string' && rec.id.length > 0 ? rec.id : petHint;
-    const species = typeof rec.species === 'string' && rec.species.length > 0 ? rec.species : undefined;
-    if (id && species && id !== species) return `${id} (${species})`;
+    const rawId = typeof rec.id === 'string' ? rec.id.trim() : '';
+    const rawSpecies = typeof rec.species === 'string' ? rec.species.trim() : '';
+
+    if (hint && rawId && rawId !== hint) {
+      return rawSpecies ? `${hint} / id="${rawId}" (${rawSpecies})` : `${hint} / id="${rawId}"`;
+    }
+
+    const id = rawId || hint;
+    if (id && rawSpecies && id !== rawSpecies) return `${id} (${rawSpecies})`;
     if (id) return id;
-    if (species) return species;
+    if (rawSpecies) return rawSpecies;
   }
-  return petHint ?? 'unknown';
+  return hint || 'unknown';
 }
 
 function formatZodIssue(issue: z.ZodIssue): string {
@@ -118,7 +128,8 @@ export function resolveStateAnimation(asset: PetAsset, state: PetStateName): Pet
     };
   }
 
-  for (const candidate of FALLBACK_CHAIN[state]) {
+  const chain = FALLBACK_CHAIN[state] ?? [];
+  for (const candidate of chain) {
     const found = asset.states[candidate];
     if (found) return found;
   }
@@ -132,7 +143,16 @@ export async function loadPetAsset(
   petsDir: string = join(process.cwd(), 'assets', 'pets')
 ): Promise<PetAsset> {
   const filePath = join(petsDir, `${petId}.pet.json`);
-  const content = await readFile(filePath, 'utf8');
+  let content: string;
+  try {
+    content = await readFile(filePath, 'utf8');
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to read pet asset "${petId}" (${filePath}): ${detail}`, {
+      cause: err,
+    });
+  }
+
   let raw: unknown;
   try {
     raw = JSON.parse(content);
@@ -142,5 +162,12 @@ export async function loadPetAsset(
       cause: err,
     });
   }
-  return validatePetAsset(raw, petId);
+
+  const asset = validatePetAsset(raw, petId);
+  if (asset.id !== petId) {
+    throw new Error(
+      `Pet asset ID mismatch for "${petId}" (${filePath}): expected id "${petId}", got "${asset.id}"`
+    );
+  }
+  return asset;
 }

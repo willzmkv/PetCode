@@ -3,10 +3,26 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+from typing import Any, TypedDict
 
 SPRITE_WIDTH = 32
 SPRITE_HEIGHT = 24
 VALID_CHARS = {".", "#"}
+
+
+class BubbleOffset(TypedDict):
+    dx: int
+    dy: int
+
+
+class PetSpec(TypedDict):
+    id: str
+    name: str
+    species: str
+    bubbleOffset: BubbleOffset
+    eye_rows: list[int]
+    sleep_w: int
+    idle: list[str]
 
 
 def validate_frame(frame: list[str], label: str) -> None:
@@ -23,25 +39,74 @@ def validate_frame(frame: list[str], label: str) -> None:
             raise ValueError(f"{label} row {row_idx}: invalid characters {sorted(bad_chars)}")
 
 
-def shift_frame(rows: list[str], dx: int = 0, dy: int = 0) -> list[str]:
-    """Shift active pixels by (dx, dy) within the 32x24 canvas."""
-    out = [["." for _ in range(SPRITE_WIDTH)] for _ in range(SPRITE_HEIGHT)]
-    for r in range(SPRITE_HEIGHT):
-        for c in range(SPRITE_WIDTH):
-            if rows[r][c] == "#":
-                nr, nc = r + dy, c + dx
-                if 0 <= nr < SPRITE_HEIGHT and 0 <= nc < SPRITE_WIDTH:
-                    out[nr][nc] = "#"
-
-    # Preserve top ear/crown tips when a tall sprite (e.g. rabbit) jumps near y=0.
-    if dy < 0 and "#" in rows[0]:
-        out[0] = ["." for _ in range(SPRITE_WIDTH)]
-        for c, ch in enumerate(rows[0]):
+def _shift_row_x(row: str, dx: int) -> str:
+    """Shift a single 32-char row horizontally by dx, dropping out-of-bounds pixels."""
+    if dx == 0:
+        return row
+    out_row = ["."] * SPRITE_WIDTH
+    for c, ch in enumerate(row):
+        if ch == "#":
             nc = c + dx
-            if ch == "#" and 0 <= nc < SPRITE_WIDTH:
-                out[0][nc] = "#"
+            if 0 <= nc < SPRITE_WIDTH:
+                out_row[nc] = "#"
+    return "".join(out_row)
 
-    return ["".join(row) for row in out]
+
+def shift_frame(rows: list[str], dx: int = 0, dy: int = 0) -> list[str]:
+    """Shift active pixels by (dx, dy) within 32x24, compressing interior rows if dy < 0 hits y=0."""
+    active_rows = [r for r in range(SPRITE_HEIGHT) if "#" in rows[r]]
+    if not active_rows:
+        return ["." * SPRITE_WIDTH for _ in range(SPRITE_HEIGHT)]
+
+    top_r, bot_r = active_rows[0], active_rows[-1]
+
+    if dy < 0 and top_r + dy < 0:
+        overflow = -(top_r + dy)
+        old_h = bot_r - top_r + 1
+        target_h = max(1, old_h - overflow)
+        if target_h == 1:
+            kept = [top_r]
+        else:
+            # Drop duplicate adjacent interior rows first (e.g. tall ear stems),
+            # then evenly drop remaining interior rows, preserving top_r and bot_r.
+            drops_needed = old_h - target_h
+            dup_candidates = [r for r in range(top_r + 1, bot_r) if rows[r] == rows[r - 1]]
+            dropped: set[int] = set(dup_candidates[:drops_needed])
+            remaining_needed = drops_needed - len(dropped)
+            if remaining_needed > 0:
+                interior = [r for r in range(top_r + 1, bot_r) if r not in dropped]
+                for i in range(remaining_needed):
+                    idx = (i * len(interior)) // remaining_needed
+                    dropped.add(interior[idx])
+            kept = [r for r in range(top_r, bot_r + 1) if r not in dropped]
+
+        out = ["." * SPRITE_WIDTH for _ in range(SPRITE_HEIGHT)]
+        for dst_r, src_r in enumerate(kept):
+            out[dst_r] = _shift_row_x(rows[src_r], dx)
+        return out
+
+    out = ["." * SPRITE_WIDTH for _ in range(SPRITE_HEIGHT)]
+    for r in range(SPRITE_HEIGHT):
+        nr = r + dy
+        if 0 <= nr < SPRITE_HEIGHT:
+            out[nr] = _shift_row_x(rows[r], dx)
+    return out
+
+
+def crouch_frame(rows: list[str]) -> list[str]:
+    """Lower upper body by 1px while keeping grounded ankles/feet anchored at rows 22-23."""
+    if len(rows) != SPRITE_HEIGHT:
+        raise ValueError(f"Expected {SPRITE_HEIGHT} rows, got {len(rows)}")
+    out = ["." * SPRITE_WIDTH]
+    out.extend(rows[: SPRITE_HEIGHT - 4])
+    merged_hip = "".join(
+        "#" if (a == "#" or b == "#") else "."
+        for a, b in zip(rows[SPRITE_HEIGHT - 4], rows[SPRITE_HEIGHT - 3])
+    )
+    out.append(merged_hip)
+    out.append(rows[SPRITE_HEIGHT - 2])
+    out.append(rows[SPRITE_HEIGHT - 1])
+    return out
 
 
 def mirror_frame(rows: list[str]) -> list[str]:
@@ -53,6 +118,8 @@ def blink_eyes(rows: list[str], eye_rows: list[int]) -> list[str]:
     """Clear isolated interior eye pixels while preserving outer silhouette edges."""
     out = [list(r) for r in rows]
     for r in eye_rows:
+        if not (0 <= r < SPRITE_HEIGHT):
+            raise ValueError(f"eye_row {r} out of range 0..{SPRITE_HEIGHT - 1}")
         hash_cols = [idx for idx, ch in enumerate(rows[r]) if ch == "#"]
         if len(hash_cols) < 3:
             continue
@@ -63,8 +130,10 @@ def blink_eyes(rows: list[str], eye_rows: list[int]) -> list[str]:
     return ["".join(row) for row in out]
 
 
-def make_sleep_pose(width: int = 18) -> list[str]:
-    """Create a low curled sleeping silhouette anchored at y=23."""
+def make_sleep_pose(width: int = 18, breath: bool = False) -> list[str]:
+    """Create a low curled sleeping silhouette anchored at y=23, optionally expanded for inhale."""
+    if width < 8 or width > SPRITE_WIDTH:
+        raise ValueError(f"Sleep pose width must be between 8 and {SPRITE_WIDTH}, got {width}")
     rows = ["." * SPRITE_WIDTH for _ in range(SPRITE_HEIGHT)]
     left = (SPRITE_WIDTH - width) // 2
     right_pad = SPRITE_WIDTH - left - width
@@ -72,7 +141,11 @@ def make_sleep_pose(width: int = 18) -> list[str]:
     mid_1 = "." * (left + 1) + "#" + "." * (width - 4) + "#" + "." * (right_pad + 1)
     mid_2 = "." * left + "#" + "." * 4 + "##" + "." * (width - 8) + "#" + "." * right_pad
     bot_line = "." * left + "#" * width + "." * right_pad
-    rows[19] = top_line
+    if breath:
+        rows[18] = top_line
+        rows[19] = mid_1
+    else:
+        rows[19] = top_line
     rows[20] = mid_1
     rows[21] = mid_2
     rows[22] = mid_1
@@ -80,7 +153,9 @@ def make_sleep_pose(width: int = 18) -> list[str]:
     return rows
 
 
-def build_states(pet_id: str, idle: list[str], eye_rows: list[int], sleep_w: int) -> dict:
+def build_states(
+    pet_id: str, idle: list[str], eye_rows: list[int], sleep_w: int
+) -> dict[str, dict[str, Any]]:
     """Build all 19 canonical animation states from a validated 32x24 idle pose."""
     validate_frame(idle, f"{pet_id}.idle")
     idle_blink = blink_eyes(idle, eye_rows)
@@ -88,11 +163,12 @@ def build_states(pet_id: str, idle: list[str], eye_rows: list[int], sleep_w: int
     walk_2 = shift_frame(idle, dx=1, dy=-1)
     jump_1 = shift_frame(idle, dx=0, dy=-2)
     jump_2 = shift_frame(idle, dx=0, dy=-3)
-    sleep_1 = make_sleep_pose(sleep_w)
-    sleep_2 = shift_frame(sleep_1, dx=0, dy=0)
-    sad_1 = shift_frame(idle, dx=0, dy=1)
+    sleep_1 = make_sleep_pose(sleep_w, breath=False)
+    sleep_2 = make_sleep_pose(sleep_w, breath=True)
+    crouch_1 = crouch_frame(idle)
+    crouch_blink = blink_eyes(crouch_1, [r + 1 for r in eye_rows])
 
-    states = {
+    states: dict[str, dict[str, Any]] = {
         "idle": {"fps": 2, "loop": True, "frames": [idle, idle, idle_blink, idle]},
         "walk_right": {"fps": 5, "loop": True, "frames": [idle, walk_1, walk_2, walk_1]},
         "walk_left": {
@@ -102,17 +178,17 @@ def build_states(pet_id: str, idle: list[str], eye_rows: list[int], sleep_w: int
         },
         "happy": {"fps": 5, "loop": True, "frames": [idle, jump_1, jump_2, jump_1]},
         "thinking": {"fps": 2, "loop": True, "frames": [idle, idle_blink]},
-        "reading": {"fps": 2, "loop": True, "frames": [idle, idle_blink]},
-        "writing": {"fps": 4, "loop": True, "frames": [idle, shift_frame(idle, dx=1, dy=0)]},
-        "eating": {"fps": 4, "loop": True, "frames": [idle, shift_frame(idle, dx=0, dy=1)]},
-        "drinking": {"fps": 4, "loop": True, "frames": [idle, shift_frame(idle, dx=0, dy=1)]},
+        "reading": {"fps": 2, "loop": True, "frames": [idle, idle, idle_blink]},
+        "writing": {"fps": 4, "loop": True, "frames": [idle, walk_1]},
+        "eating": {"fps": 4, "loop": True, "frames": [idle, crouch_1]},
+        "drinking": {"fps": 4, "loop": True, "frames": [idle, crouch_1, crouch_blink, crouch_1]},
         "sleeping": {"fps": 2, "loop": True, "frames": [sleep_1, sleep_2]},
-        "waking": {"fps": 3, "loop": False, "frames": [sleep_1, sad_1, idle]},
+        "waking": {"fps": 3, "loop": False, "frames": [sleep_1, crouch_1, idle]},
         "bathing": {"fps": 4, "loop": True, "frames": [idle, jump_1]},
         "playing": {"fps": 5, "loop": True, "frames": [idle, walk_1, jump_1, walk_2]},
         "exercising": {"fps": 6, "loop": True, "frames": [idle, jump_1, jump_2, jump_1]},
-        "sick": {"fps": 2, "loop": True, "frames": [sad_1, sleep_1]},
-        "sad": {"fps": 2, "loop": True, "frames": [sad_1, idle]},
+        "sick": {"fps": 2, "loop": True, "frames": [crouch_1, sleep_1]},
+        "sad": {"fps": 2, "loop": True, "frames": [crouch_1, idle]},
         "startled": {"fps": 6, "loop": False, "frames": [jump_2, jump_1, idle]},
         "surprised": {"fps": 4, "loop": False, "frames": [jump_1, idle]},
         "interacting": {"fps": 4, "loop": True, "frames": [idle, jump_1, idle_blink]},
@@ -125,7 +201,7 @@ def build_states(pet_id: str, idle: list[str], eye_rows: list[int], sleep_w: int
     return states
 
 
-PETS = [
+PETS: list[PetSpec] = [
     {
         "id": "coelho",
         "name": "Coelho",
@@ -265,12 +341,10 @@ PETS = [
 ]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Generate native PetCode sprite JSON assets.")
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
+def generate_all_pets(out_dir: Path) -> list[Path]:
+    """Generate LF-terminated .pet.json files for all native pets into out_dir."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    generated_paths: list[Path] = []
     for pet in PETS:
         payload = {
             "id": pet["id"],
@@ -283,9 +357,18 @@ def main() -> None:
             "bubbleOffset": pet["bubbleOffset"],
             "states": build_states(pet["id"], pet["idle"], pet["eye_rows"], pet["sleep_w"]),
         }
-        out_path = args.out_dir / f"{pet['id']}.pet.json"
+        out_path = out_dir / f"{pet['id']}.pet.json"
         with out_path.open("w", encoding="utf-8", newline="\n") as f:
             f.write(json.dumps(payload, indent=2) + "\n")
+        generated_paths.append(out_path)
+    return generated_paths
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate native PetCode sprite JSON assets.")
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+    for out_path in generate_all_pets(args.out_dir):
         print(f"Generated {out_path}")
 
 
